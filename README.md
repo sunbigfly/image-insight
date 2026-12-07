@@ -4,7 +4,7 @@
   <strong>让网页图片、GIF 与视频从“看见”变成“看懂”</strong>
   <br><br>
   <a href="https://greasyfork.org/zh-CN/scripts/594142-%E5%9B%BE%E5%83%8F%E6%B7%B1%E8%AF%BB-image-insight"><img alt="安装脚本" src="https://img.shields.io/badge/Greasy%20Fork-安装脚本-536af5"></a>
-  <img alt="版本" src="https://img.shields.io/badge/version-1.3.6-536af5">
+  <img alt="版本" src="https://img.shields.io/badge/version-1.3.10-536af5">
   <a href="https://github.com/sunbigfly/image-insight/blob/main/LICENSE"><img alt="许可证" src="https://img.shields.io/badge/license-MIT-f5de53"></a>
 </div>
 
@@ -39,6 +39,7 @@ Reddit 帖子、正文和评论的文字翻译已独立到 `D:\OneDrive\桌面\f
 - 解析字幕自动使用「译文在上、原文在下」显示；X／Reddit 接管后屏蔽宿主字幕，并直接隐藏播放器底部 CC 入口，只显示工具生成的双语字幕。
 - 字幕解析开始时只暂停一次，等待期间可自行播放、暂停；一旦恢复过播放，字幕就绪或任务失败时不再自动改变播放状态。
 - 中文译文显示在上方，原文显示在下方；字幕保持原时间轴，不把整段译文重复填入每个 cue。
+- AI 先提交播放点附近的语义组，以时间片编号回填并复用已有译文。每个视频最多三路，页面共用六个字幕请求位，后台最多占两路。浏览器 Performance 中可查看 `image-insight:subtitle` 的排队与当前位置首条译文耗时。字幕模型和接口可单独设置，默认 `none`。CommandCode 的 DeepSeek V4.1 Flash 在自动模式使用 Messages。图片识别、视觉追问与音轨转写继续使用各自配置。
 - 用户主动解析视频内容后，按字幕对话轮次提取最多 9 张关键帧，结合字幕判断教程、访谈、影视、搞笑视频等内容的真实结构。
 - Reddit 分离的视频与音轨可同步播放。
 

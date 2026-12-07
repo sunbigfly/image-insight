@@ -1,6 +1,7 @@
 import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOptions, SiteRule, DecodedBitmap, MediaError } from './media-types';
+import { orderedSubtitleChunks, reportSubtitleTiming, retryAfterDelay, SubtitleRequestQueue, subtitleLeadIndex, subtitleMessagesBody, subtitleProtocol, usesSubtitleMessages } from './subtitle-translation';
 /*
- * 产品契约（v1.3.9）
+ * 产品契约（v1.3.10）
  * 1. 脚本注入所有 HTTP(S) 页面，但只处理命中内置或自定义站点规则的实际可见图片、视频及 Reddit GIF 播放器；桌面端悬停显示解析入口，图片另有多选入口，触屏端点击媒体右上角图标或长按后显示的识别按钮开始解析。
  *    默认启用 X/Twitter 与 Reddit；其他网站须先在设置中添加 URL 与 CSS 上下文规则。
  * 2. 只有用户主动触发后才读取媒体并调用 AI，不自动扫描或上传页面内容。
@@ -27,7 +28,7 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
   'use strict';
 
   const APP_NAME = '图像深读';
-  const APP_VERSION = '1.3.9';
+  const APP_VERSION = '1.3.10';
   const ANALYSIS_CONTRACT_VERSION = 21;
   const SUBTITLE_TIMELINE_CONTRACT_VERSION = 2;
   const INSTANCE_ATTRIBUTE = 'data-image-insight-host';
@@ -70,6 +71,9 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
   const MAX_ANALYSIS_SUBTITLE_CHARS = 24000;
   const MAX_SUBTITLE_TRANSLATION_CHUNK_CUES = 60;
   const MAX_SUBTITLE_TRANSLATION_CHUNK_CHARS = 6000;
+  const MAX_CONCURRENT_SUBTITLE_TRANSLATIONS = 3;
+  const subtitleCooldowns = new Map<string, number>();
+  const subtitleRequests = new SubtitleRequestQueue();
   const SUBTITLE_TRANSLATION_STREAM_PUBLISH_STEP = 4;
   const GOOGLE_TEMPORARY_SUBTITLE_CONCURRENCY = 3;
   const GOOGLE_TRANSLATE_WEB_ENDPOINT = 'https://translate.googleapis.com/translate_a/single';
@@ -316,6 +320,8 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
     model: '',
     cachedModels: [],
     reasoningEffort: 'none',
+    subtitleTranslationModel: '',
+    subtitleTranslationProtocol: 'auto',
     fastMode: false,
     temperature: 0,
     systemPrompt: '',
@@ -2881,6 +2887,8 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
   }
 
   function streamDeltaFromEvent(event) {
+    if (event?.type === 'content_block_delta' && event.delta?.type === 'text_delta' && typeof event.delta.text === 'string') return event.delta.text;
+    if (event?.type === 'content_block_start' && event.content_block?.type === 'text' && typeof event.content_block.text === 'string') return event.content_block.text;
     if (event?.type === 'response.output_text.delta' && typeof event.delta === 'string') return event.delta;
     if (/output_text\.delta$/i.test(event?.type || '') && typeof event?.delta === 'string') return event.delta;
     if (/output_text\.delta$/i.test(event?.type || '') && typeof event?.delta?.text === 'string') return event.delta.text;
@@ -2901,6 +2909,7 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
     const baseUrl = normalizeBaseUrl(state.config.baseUrl);
     const apiKey = state.config.apiKey;
     if (!baseUrl || !apiKey) return Promise.reject(new Error('接口设置不完整。'));
+    const messages = options.kind === 'subtitle-translation' && usesSubtitleMessages(state.config.subtitleTranslationProtocol, baseUrl, body.model);
     let handle;
     let lastSnapshot = '';
     let buffer = '';
@@ -2908,6 +2917,7 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
     let completedResponse = null;
     let streamError = null;
     let settleFromTerminalEvent = null;
+    let terminal = false;
 
     const consume = (snapshot, flush = false, isChunk = false) => {
       const text = typeof snapshot === 'string' ? snapshot : '';
@@ -2959,11 +2969,12 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
           outputText = event.text;
           options.onDelta?.(event.text, outputText);
         }
-        if (event.type === 'response.completed') {
+        if (event.type === 'response.completed' || messages && event.type === 'message_stop') {
           if (event.response) completedResponse = event.response;
           settleFromTerminalEvent?.();
         }
-        if (event.type === 'error' || event.type === 'response.failed') {
+        if (event.type === 'error' || event.type === 'response.failed' || event.type === 'response.incomplete'
+          || messages && event.type === 'message_delta' && ['max_tokens', 'refusal'].includes(event.delta?.stop_reason)) {
           streamError = new Error(event.error?.message || event.response?.error?.message || '流式响应失败。');
           settleFromTerminalEvent?.(streamError);
         }
@@ -2975,7 +2986,7 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
       const decoder = new TextDecoder();
       let receivedBytes = 0;
       try {
-        while (true) {
+        while (!terminal) {
           const { done, value } = await reader.read();
           if (done) break;
           if (!value) continue;
@@ -2984,6 +2995,7 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
           consume(text, false, true);
           options.onTransport?.({ stage: 'streaming', receivedBytes });
         }
+        if (terminal) { await reader.cancel().catch(() => {}); return; }
         const tail = decoder.decode();
         consume(tail, true, true);
       } finally {
@@ -3008,8 +3020,10 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
       };
       settleFromTerminalEvent = (error = null) => {
         if (settled) return;
+        terminal = true;
         if (error) {
           rejectOnce(error);
+          abort();
           return;
         }
         const result = completedResponse || { id: '', output_text: outputText, output: [] };
@@ -3017,14 +3031,11 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
         settled = true;
         finishTracking();
         resolve(result);
+        abort();
       };
       const complete = async (response) => {
         if (settled) return;
         try {
-          if (useReadableStream && !streamPromise && (response.response as ReadableStream<Uint8Array>)?.getReader) streamPromise = readStream(response.response);
-          if (streamPromise) await streamPromise;
-          else consume(response.responseText || response.response || '', true);
-          finishTracking();
           if (response.status < 200 || response.status >= 300) {
             let message = `接口请求失败（HTTP ${response.status}）。`;
             if (!useReadableStream) {
@@ -3035,16 +3046,25 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
                 // The response may be an SSE error which was already parsed above.
               }
             }
-            const error = streamError || new Error(message);
+            const error: MediaError = streamError || new Error(message);
             error.status = response.status;
+            if (response.status === 429) error.retryAfterMs = retryAfterDelay(response.responseHeaders);
             rejectOnce(error);
             return;
           }
+          if (useReadableStream && !streamPromise && (response.response as ReadableStream<Uint8Array>)?.getReader) streamPromise = readStream(response.response);
+          if (streamPromise) await streamPromise;
+          else consume(response.responseText || response.response || '', true);
+          finishTracking();
           if (streamError) {
             rejectOnce(streamError);
             return;
           }
-          const result = completedResponse || { id: '', output_text: outputText, output: [] };
+          let result = completedResponse;
+          if (!result && !outputText && typeof response.responseText === 'string' && response.responseText.trimStart().startsWith('{')) {
+            result = JSON.parse(response.responseText);
+          }
+          result ||= { id: '', output_text: outputText, output: [] };
           if (!extractResponseText(result) && outputText) result.output_text = outputText;
           settled = true;
           resolve(result);
@@ -3052,29 +3072,32 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
           rejectOnce(error instanceof Error ? error : new Error('无法读取流式响应。'));
         }
       };
-      const requestData = JSON.stringify({ ...responseRequestBody(body), stream: true, stream_options: { include_obfuscation: false } });
+      const requestData = JSON.stringify(messages
+        ? subtitleMessagesBody(body.model, body.instructions, body.input[0].content[0].text, body.text.format.schema, body.max_output_tokens)
+        : { ...responseRequestBody(body), stream: true, ...(options.kind === 'subtitle-translation' ? {} : { stream_options: { include_obfuscation: false } }) });
       options.onTransport?.({ stage: 'request', requestBytes: utf8ByteLength(requestData), receivedBytes: 0 });
       handle = GM_xmlhttpRequest({
         method: 'POST',
-        url: `${baseUrl}/responses`,
+        url: `${baseUrl}/${messages ? 'messages' : 'responses'}`,
         headers: {
           Accept: 'text/event-stream',
           Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json'
+          'Content-Type': 'application/json',
+          ...(messages ? { 'anthropic-version': '2023-06-01' } : {})
         },
         data: requestData,
         responseType: useReadableStream ? 'stream' : 'text',
         timeout: 180000,
         onloadstart(response) {
           options.onTransport?.({ stage: 'connected', receivedBytes: 0 });
-          if (useReadableStream && (response.response as ReadableStream<Uint8Array>)?.getReader && !streamPromise) {
+          if (response.status < 400 && useReadableStream && (response.response as ReadableStream<Uint8Array>)?.getReader && !streamPromise) {
             streamPromise = readStream(response.response).catch((error) => {
               rejectOnce(error instanceof Error ? error : new Error('无法读取流式响应。'));
             });
           }
         },
         onprogress(response) {
-          if (!useReadableStream) {
+          if (!useReadableStream && response.status < 400) {
             const snapshot = response.responseText || response.response || '';
             consume(snapshot);
             options.onTransport?.({ stage: 'streaming', receivedBytes: utf8ByteLength(snapshot) });
@@ -3106,6 +3129,48 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
         && /prompt[_\s-]?cache/i.test(error.message || '');
       if (!cacheFieldUnsupported) throw error;
       return apiStream(withoutPromptCache(body), options);
+    }
+  }
+
+  async function requestSubtitleBatch(body: MediaRecord, options: ApiOptions & { conversation: MediaRecord }, playhead: boolean) {
+    const service = `${normalizeBaseUrl(state.config.baseUrl)}|${body.model}`;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const tracker = trackConversationRequest(options.conversation, () => controller.abort(cancelledTaskError()), 'subtitle-translation-queue');
+    const delayed = Symbol('subtitle cooldown');
+    const queuedAt = performance.now();
+    let retried = false;
+    try {
+      for (;;) {
+        const wait = (subtitleCooldowns.get(service) ?? 0) - Date.now();
+        if (wait > 0) {
+          await new Promise<void>((resolve, reject) => {
+            signal.throwIfAborted();
+            const abort = () => { clearTimeout(timer); reject(cancelledTaskError()); };
+            const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve(); }, wait);
+            signal.addEventListener('abort', abort, { once: true });
+          });
+          continue;
+        }
+        const result = await subtitleRequests.run(playhead, signal, async () => {
+          assertAnalysisTaskActive(options.conversation);
+          if ((subtitleCooldowns.get(service) ?? 0) > Date.now()) return delayed;
+          subtitleCooldowns.delete(service);
+          reportSubtitleTiming('queue', queuedAt, { playhead, retried });
+          try {
+            return await apiStreamWithPromptCache(body, options);
+          } catch (error) {
+            if (error?.status !== 429) throw error;
+            subtitleCooldowns.set(service, Math.max(subtitleCooldowns.get(service) ?? 0, Date.now() + (error.retryAfterMs || 1000)));
+            if (retried) throw error;
+            retried = true;
+            return delayed;
+          }
+        });
+        if (result !== delayed) return result;
+      }
+    } finally {
+      untrackConversationRequest(options.conversation, tracker);
     }
   }
 
@@ -3219,8 +3284,10 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
     }
   }
 
-  function subtitleTranslationGroups(cues) {
-    const groups = [];
+  type SubtitleTranslationGroup = { cueIndex: number; cueIndices: number[]; startMs: number; endMs: number; text: string };
+
+  function subtitleTranslationGroups(cues): SubtitleTranslationGroup[] {
+    const groups: SubtitleTranslationGroup[] = [];
     let current = [];
     let characters = 0;
     const flush = () => {
@@ -3247,34 +3314,29 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
     return groups;
   }
 
-  function subtitleTranslationChunks(groups) {
-    const chunks = [];
-    let current = [];
+  function subtitleTranslationChunks(groups: readonly SubtitleTranslationGroup[], preferredTimeMs: number) {
+    const chunks: SubtitleTranslationGroup[][] = [];
+    let current: SubtitleTranslationGroup[] = [];
     let characters = 0;
     let cueCount = 0;
-    groups.forEach((group) => {
+    const lead = subtitleLeadIndex(groups, preferredTimeMs);
+    const flush = () => {
+      if (current.length) chunks.push(current);
+      current = [];
+      characters = 0;
+      cueCount = 0;
+    };
+    groups.forEach((group, index) => {
       const nextCharacters = group.text.length;
       const nextCueCount = group.cueIndices.length;
-      if (current.length && (cueCount + nextCueCount > MAX_SUBTITLE_TRANSLATION_CHUNK_CUES || characters + nextCharacters > MAX_SUBTITLE_TRANSLATION_CHUNK_CHARS)) {
-        chunks.push(current);
-        current = [];
-        characters = 0;
-        cueCount = 0;
-      }
+      if (index === lead || cueCount + nextCueCount > MAX_SUBTITLE_TRANSLATION_CHUNK_CUES || characters + nextCharacters > MAX_SUBTITLE_TRANSLATION_CHUNK_CHARS) flush();
       current.push(group);
       characters += nextCharacters;
       cueCount += nextCueCount;
-      // Keep the first usable translation small: one complete semantic group is
-      // enough to start playback while the remaining subtitle batches continue.
-      if (!chunks.length) {
-        chunks.push(current);
-        current = [];
-        characters = 0;
-        cueCount = 0;
-      }
+      if (index === lead) flush();
     });
-    if (current.length) chunks.push(current);
-    return chunks;
+    flush();
+    return orderedSubtitleChunks(chunks, preferredTimeMs);
   }
 
   async function googleTemporaryTranslation(text, conversation) {
@@ -3498,27 +3560,49 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
     return items;
   }
 
-  async function translateSubtitleTimeline(subtitle, conversation, onProgress = null) {
+  async function translateSubtitleTimeline(subtitle, conversation, onProgress = null, preferredTimeMs = 0) {
+    const translationStarted = performance.now();
     const cues = normalizeSubtitleCues(subtitle?.cues);
     if (!cues.length || !subtitleTimelineNeedsTranslation({ ...subtitle, cues })) {
       return { ...subtitle, timelineContractVersion: SUBTITLE_TIMELINE_CONTRACT_VERSION, cues, translationReady: true };
     }
     const groups = subtitleTranslationGroups(cues);
-    const chunks = subtitleTranslationChunks(groups);
+    const chunks = subtitleTranslationChunks(groups, preferredTimeMs);
+    const transcript = subtitleTranscript(cues);
     const translatedByIndex = new Map(cues.flatMap((cue, cueIndex) => {
       const translation = cleanText(cue.translationZh);
       return translation || !subtitleCueNeedsTranslation(cue.text) ? [[cueIndex, translation]] : [];
     }));
+    const playheadCue = cues.findIndex((cue) => cue.endMs > preferredTimeMs && subtitleCueNeedsTranslation(cue.text));
+    let measuredFirstText = false;
+    const markPlayheadText = (cached: boolean): void => {
+      if (measuredFirstText || playheadCue < 0 || !translatedByIndex.get(playheadCue)) return;
+      measuredFirstText = true;
+      reportSubtitleTiming('first-playhead-text', translationStarted, { cached });
+    };
+    markPlayheadText(true);
     const translatedCues = () => cues.map((cue, cueIndex) => ({ ...cue, translationZh: translatedByIndex.get(cueIndex) || '' }));
     const partialSubtitle = () => ({
       ...subtitle,
       timelineContractVersion: SUBTITLE_TIMELINE_CONTRACT_VERSION,
       cues: translatedCues(),
-      transcript: subtitleTranscript(cues),
+      transcript,
       translationReady: false,
       translatedCueIndices: [...translatedByIndex.keys()]
     });
-    const requestEntries = async (entries, retry = false, progress = null) => {
+    let completedChunks = 0;
+    let lastPublishedAt = -Infinity;
+    const publish = (streaming: boolean, immediate = false) => {
+      const now = performance.now();
+      if (!immediate && now - lastPublishedAt < 80) return;
+      lastPublishedAt = now;
+      onProgress?.(Math.min(chunks.length, completedChunks + Number(streaming)), chunks.length, partialSubtitle(), {
+        streaming,
+        translatedCueCount: translatedByIndex.size,
+        totalCueCount: cues.length,
+      });
+    };
+    const requestEntries = async (entries, retry = false, lead = false) => {
       const targetIndices = new Set<number>(entries.flatMap((entry) => entry.cueIndices));
       const firstCueIndex = entries[0]?.cueIndex || 0;
       const lastCueIndex = entries.at(-1)?.cueIndices?.at(-1) || firstCueIndex;
@@ -3532,7 +3616,8 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
         '</semantic_group>'
       ].join('\n')).join('\n');
       const body: MediaRecord = {
-        model: state.config.model,
+        model: state.config.subtitleTranslationModel || state.config.model,
+        reasoning: { effort: 'none' },
         instructions: [
           '你是视频字幕翻译与语义校正器。先结合前后文还原因播放器切片而被截断的完整句子、指代和语气，再翻译成自然、准确的简体中文。',
           '每个 semantic_group 是一个连续语义段，但必须为其中每个方括号 cue_index 分别输出一项，以便严格回填该 cue 的起止时间。',
@@ -3563,8 +3648,7 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
         store: false
       };
       applyConversationPromptCache(body, conversation);
-      let acceptedCount = 0;
-      let publishedCount = 0;
+      let hasPublishedLead = false;
       const acceptItems = (items) => {
         let changed = false;
         for (const item of items) {
@@ -3576,59 +3660,35 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
           translatedByIndex.set(cueIndex, translation);
           changed = true;
         }
-        acceptedCount = [...targetIndices].filter((cueIndex) => translatedByIndex.has(cueIndex)).length;
         return changed;
       };
-      const publishStreamed = (force = false) => {
-        if (!progress || !acceptedCount || (!force && acceptedCount === publishedCount)) return;
-        publishedCount = acceptedCount;
-        onProgress?.(progress.chunkIndex + 1, progress.chunkCount, partialSubtitle(), {
-          streaming: true,
-          translatedCueCount: translatedByIndex.size,
-          totalCueCount: cues.length
-        });
-      };
-      const response = await apiStreamWithPromptCache(body, {
+      const response = await requestSubtitleBatch(body, {
         kind: 'subtitle-translation',
         conversation,
         onDelta(_delta, snapshot) {
-          if (acceptItems(parseStreamedSubtitleTranslationItems(snapshot))) publishStreamed();
+          if (!acceptItems(parseStreamedSubtitleTranslationItems(snapshot))) return;
+          markPlayheadText(false);
+          publish(true, lead && !hasPublishedLead);
+          hasPublishedLead = true;
         }
-      });
+      }, lead);
       acceptItems(parseSubtitleTranslationResult(response));
-      publishStreamed(true);
+      markPlayheadText(false);
     };
     const entriesForIndices = (entries, indices) => entries.map((entry) => ({
       ...entry,
       cueIndices: entry.cueIndices.filter((cueIndex) => indices.has(cueIndex))
     })).filter((entry) => entry.cueIndices.length);
-    const firstPendingChunkIndex = chunks.findIndex((chunk) => chunk.some((entry) => (
+    const pendingChunks = chunks.filter((chunk) => chunk.some((entry) => (
       entry.cueIndices.some((cueIndex) => !translatedByIndex.has(cueIndex))
     )));
-    if (firstPendingChunkIndex < 0) {
-      return {
-        ...subtitle,
-        timelineContractVersion: SUBTITLE_TIMELINE_CONTRACT_VERSION,
-        cues: translatedCues(),
-        transcript: subtitleTranscript(cues),
-        translationReady: true
-      };
-    }
-    for (let chunkIndex = firstPendingChunkIndex; chunkIndex < chunks.length; chunkIndex += 1) {
+    completedChunks = chunks.length - pendingChunks.length;
+    if (pendingChunks.length) onProgress?.(completedChunks + 1, chunks.length);
+    await forEachWithConcurrency(pendingChunks, MAX_CONCURRENT_SUBTITLE_TRANSLATIONS, async (chunk, chunkIndex) => {
       assertAnalysisTaskActive(conversation);
-      const chunk = chunks[chunkIndex];
-      onProgress?.(chunkIndex + 1, chunks.length);
       const pendingIndices = new Set(chunk.flatMap((entry) => entry.cueIndices).filter((cueIndex) => !translatedByIndex.has(cueIndex)));
-      if (!pendingIndices.size) {
-        onProgress?.(chunkIndex + 1, chunks.length, partialSubtitle(), {
-          streaming: false,
-          translatedCueCount: translatedByIndex.size,
-          totalCueCount: cues.length
-        });
-        continue;
-      }
       const pendingEntries = entriesForIndices(chunk, pendingIndices);
-      await requestEntries(pendingEntries, false, { chunkIndex, chunkCount: chunks.length });
+      await requestEntries(pendingEntries, false, chunkIndex === 0);
       let missingIndices = new Set(chunk.flatMap((entry) => entry.cueIndices).filter((cueIndex) => !translatedByIndex.has(cueIndex)));
       let emptyGroups = chunk.filter((entry) => subtitleCueNeedsTranslation(entry.text) && !entry.cueIndices.some((cueIndex) => translatedByIndex.get(cueIndex)));
       if (missingIndices.size || emptyGroups.length) {
@@ -3642,20 +3702,14 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
         emptyGroups = chunk.filter((entry) => subtitleCueNeedsTranslation(entry.text) && !entry.cueIndices.some((cueIndex) => translatedByIndex.get(cueIndex)));
       }
       if (missingIndices.size || emptyGroups.length) throw new Error(`第 ${chunkIndex + 1} 批仍有 ${missingIndices.size || emptyGroups.length} 条字幕没有按时间片返回中文。`);
-      onProgress?.(chunkIndex + 1, chunks.length, {
-        ...subtitle,
-        timelineContractVersion: SUBTITLE_TIMELINE_CONTRACT_VERSION,
-        cues: translatedCues(),
-        transcript: subtitleTranscript(cues),
-        translationReady: chunkIndex === chunks.length - 1,
-        translatedCueIndices: [...translatedByIndex.keys()]
-      });
-    }
+      completedChunks += 1;
+      publish(false, true);
+    });
     return {
       ...subtitle,
       timelineContractVersion: SUBTITLE_TIMELINE_CONTRACT_VERSION,
       cues: translatedCues(),
-      transcript: subtitleTranscript(cues),
+      transcript,
       translationReady: true
     };
   }
@@ -3680,10 +3734,15 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
     let temporarySubtitle = null;
     let finalTranslationReady = false;
     let presentationReleased = !playbackGate;
+    const currentTimeMs = Math.max(0, Number(videoElementForTarget(item.image)?.currentTime) * 1000 || 0);
+    const sourceCues = normalizeSubtitleCues(subtitle.cues);
+    const playableCues = sourceCues.filter((cue) => subtitleCueNeedsTranslation(cue.text));
+    const firstCue = playableCues[subtitleLeadIndex(playableCues, currentTimeMs)];
     const presentTranslatedSubtitle = (displayedSubtitle) => {
-      const hasTranslation = normalizeSubtitleCues(displayedSubtitle?.cues).some((cue) => cue.translationZh);
-      if (!displayedSubtitle || (needsTranslation && !hasTranslation)) return false;
+      if (!displayedSubtitle) return false;
       const firstPresentation = !presentationReleased;
+      if (firstPresentation && needsTranslation && firstCue && !displayedSubtitle.cues.some((cue) => cue.translationZh
+        && cue.startMs === firstCue.startMs && cue.endMs === firstCue.endMs)) return false;
       if (firstPresentation) {
         playbackGate?.reveal();
         conversation.subtitlePlaybackGate = null;
@@ -3705,7 +3764,6 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
       if (!patchVideoSubtitleProgress(conversation)) renderConversationState(conversation);
       else renderBackgroundTask();
     };
-    const currentTimeMs = Math.max(0, Number(videoElementForTarget(item.image)?.currentTime) * 1000 || 0);
     if (needsTranslation) {
       void translateTemporarySubtitleWithGoogle(
         subtitle,
@@ -3725,7 +3783,7 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
           conversation.subtitle = displayedSubtitle;
           presentTranslatedSubtitle(displayedSubtitle);
           conversation.progress = !presentationReleased
-            ? `视频已暂停 · AI 已处理 ${progress?.translatedCueCount || 0} / ${progress?.totalCueCount || normalizeSubtitleCues(subtitle.cues).length} 条，等待首批可用译文`
+            ? `视频已暂停 · AI 已处理 ${progress?.translatedCueCount || 0} / ${progress?.totalCueCount || sourceCues.length} 条，等待当前位置的译文`
             : (progress?.streaming
               ? `AI 字幕正在流式覆盖 · 已处理 ${progress.translatedCueCount} / ${progress.totalCueCount} 条`
               : `双语字幕已生成 ${chunkIndex} / ${chunkCount}，可先观看视频`);
@@ -3736,7 +3794,7 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
         conversation.progressPercent = baseProgress + Math.round(chunkIndex / Math.max(1, chunkCount) * 4);
         if (!patchVideoSubtitleProgress(conversation)) renderConversationState(conversation);
         else renderBackgroundTask();
-      });
+      }, currentTimeMs);
       finalTranslationReady = true;
     } catch (error) {
       finalTranslationReady = true;
@@ -3753,6 +3811,9 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
 
   function extractResponseText(response) {
     if (typeof response?.output_text === 'string' && response.output_text.trim()) return response.output_text.trim();
+    if (response?.type === 'message' && Array.isArray(response.content)) {
+      return response.content.filter((part) => part?.type === 'text' && typeof part.text === 'string').map((part) => part.text).join('').trim();
+    }
     const parts = [];
     for (const item of response?.output || []) {
       if (item?.type !== 'message') continue;
@@ -4798,7 +4859,7 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
       if (!partialSubtitle) return;
       primarySubtitle = partialSubtitle;
       publish(temporarySubtitle ? mergeTemporarySubtitle(primarySubtitle, temporarySubtitle) : primarySubtitle);
-    });
+    }, rangeStartMs);
     finalTranslationReady = true;
     publish(translated);
     conversation.subtitle.translationReady = true;
@@ -6093,7 +6154,8 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
 
   function pumpAnalysisQueue() {
     while (state.runningAnalysisTaskIds.size < MAX_CONCURRENT_ANALYSES && state.analysisQueue.length) {
-      const entry = state.analysisQueue.shift();
+      const selected = state.open ? state.analysisQueue.findIndex(({ conversation }) => conversation.id === state.current?.id) : -1;
+      const [entry] = state.analysisQueue.splice(Math.max(0, selected), 1);
       const { conversation, run, resolve } = entry;
       if (conversation.taskState === 'cancelled') {
         resolve(conversation);
@@ -6669,6 +6731,7 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
       conversation.analysisMetrics = analysisMetrics;
       let streamedOutput = '';
       let lastProgressPaint = 0;
+      let lastProgressParse = -Infinity;
       const streamStartedAt = Date.now();
       let receivedBytes = 0;
       let eventStage = '正在上传图片并等待模型响应';
@@ -6717,8 +6780,8 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
             analysisMetrics.firstDeltaMs ||= Date.now() - requestStartedAt;
             streamedOutput = fullText;
             const now = performance.now();
-            if (now - lastProgressPaint < 120) return;
-            lastProgressPaint = now;
+            if (now - lastProgressParse < (analysisMetrics.firstUsefulMs ? 80 : 16)) return;
+            lastProgressParse = now;
             const partialAnalysis = parseProgressiveAnalysis(fullText);
             if (partialAnalysis) {
               const firstImageAnalysis = partialAnalysis.images?.[0];
@@ -6728,6 +6791,7 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
               if (!analysisMetrics.firstUsefulMs && (hasTextEdition || hasOverviewStage)) {
                 analysisMetrics.firstUsefulMs = Date.now() - requestStartedAt;
               }
+              lastProgressPaint = now;
               conversation.partialAnalysis = partialAnalysis;
               conversation.progress = hasOverviewStage
                 ? '图片文字版已完成 · 正在生成整体解读'
@@ -6736,7 +6800,8 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
               updateProgressiveAnalysisUI(conversation);
               updateHistoryTaskProgress(conversation);
               renderBackgroundTask();
-            } else {
+            } else if (now - lastProgressPaint >= 80) {
+              lastProgressPaint = now;
               setLiveProgress(`正在流式生成结构 · ${fullText.length} 字符`, Math.min(88, 64 + Math.round(fullText.length / 520)));
             }
           }
@@ -12614,7 +12679,7 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
               <div class="ii-field full">
                 <label for="ii-base-url">API Base URL</label>
                 <input id="ii-base-url" name="baseUrl" type="url" required spellcheck="false" value="${escapeHTML(config.baseUrl)}" placeholder="https://api.openai.com/v1">
-                <small>填写包含版本号的基础地址；脚本会请求其 /models 与 /responses。</small>
+                <small>基础地址填到版本号；图片识别使用 Responses，字幕翻译协议可单独指定。</small>
               </div>
               <div class="ii-field full">
                 <label for="ii-api-key">API Key</label>
@@ -12633,6 +12698,16 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
                 <label for="ii-effort">思考深度</label>
                 <select id="ii-effort" name="reasoningEffort">
                   ${['none', 'low', 'medium', 'high', 'xhigh', 'max'].map((effort) => `<option value="${effort}" ${config.reasoningEffort === effort ? 'selected' : ''}>${effort}</option>`).join('')}
+                </select>
+              </div>
+              <div class="ii-field">
+                <label for="ii-subtitle-model">字幕翻译模型</label>
+                <input id="ii-subtitle-model" name="subtitleTranslationModel" type="text" placeholder="留空沿用主模型" value="${escapeHTML(config.subtitleTranslationModel || '')}">
+              </div>
+              <div class="ii-field">
+                <label for="ii-subtitle-protocol">字幕翻译接口</label>
+                <select id="ii-subtitle-protocol" name="subtitleTranslationProtocol">
+                  ${[['auto', '自动'], ['responses', 'OpenAI Responses'], ['messages', 'Anthropic Messages']].map(([value, label]) => `<option value="${value}" ${subtitleProtocol(config.subtitleTranslationProtocol) === value ? 'selected' : ''}>${label}</option>`).join('')}
                 </select>
               </div>
               <div class="ii-field full">
@@ -14091,6 +14166,8 @@ import type { MediaRecord, FontOverrides, SubtitleOptions, ApiOptions, StageOpti
       apiKey,
       model,
       reasoningEffort: String(data.get('reasoningEffort') || 'none'),
+      subtitleTranslationModel: String(data.get('subtitleTranslationModel') || '').trim(),
+      subtitleTranslationProtocol: subtitleProtocol(data.get('subtitleTranslationProtocol')),
       fastMode: data.get('fastMode') === 'on',
       temperature: clamp(data.get('temperature'), 0, 2),
       systemPrompt: systemPrompt && systemPrompt !== defaultAnalysisInstructions() ? systemPrompt : '',

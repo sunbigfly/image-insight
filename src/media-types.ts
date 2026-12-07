@@ -13,4 +13,4 @@ export interface StageOptions { streaming?: boolean; deepClueLoading?: boolean; 
 export interface SiteRule { urlPattern?: string; containerSelector?: string; titleSelector?: string; authorSelector?: string; bodySelector?: string; captionSelector?: string }
 export type DecodedBitmap = ImageBitmap | (HTMLImageElement & { close?(): void });
 
-export interface MediaError extends Error { status?: number; code?: string; cancelled?: boolean }
+export interface MediaError extends Error { status?: number; retryAfterMs?: number; code?: string; cancelled?: boolean }
