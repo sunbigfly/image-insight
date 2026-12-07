@@ -4,7 +4,7 @@
   <strong>让网页图片、GIF 与视频从“看见”变成“看懂”</strong>
   <br><br>
   <a href="https://greasyfork.org/zh-CN/scripts/594142-%E5%9B%BE%E5%83%8F%E6%B7%B1%E8%AF%BB-image-insight"><img alt="安装脚本" src="https://img.shields.io/badge/Greasy%20Fork-安装脚本-536af5"></a>
-  <img alt="版本" src="https://img.shields.io/badge/version-1.3.10-536af5">
+  <img alt="版本" src="https://img.shields.io/badge/version-1.3.11-536af5">
   <a href="https://github.com/sunbigfly/image-insight/blob/main/LICENSE"><img alt="许可证" src="https://img.shields.io/badge/license-MIT-f5de53"></a>
 </div>
 
@@ -14,6 +14,7 @@
 
 ## 近期重点
 
+- **面板性能**：设置、历史、解析和预览直接打开。历史和设置选项分批加载，多图批注只在视口附近计算连线，全屏预览期间暂停底层面板布局。
 - **视频先字幕、后深读**：首次触发不打开浮窗，先暂停原播放器并暂时隐藏原始 CC；首条谷歌译文到达后替换为双语字幕并恢复播放，没有可用字幕时可转写音轨。AI 译文完成一条就无感接管一条。只有随后点击“解析视频内容”，才会提取关键帧并生成整体解读。
 - **GIF 时间序列理解**：本地预览保留原动图，模型侧按时长和画面变化选取最多 9 张关键帧，以压缩时间板理解动作与前后变化。
 - **按需深度线索**：基础解析完成后，可单独补充可能来源，以及地点、时代、物种、商品、人物或真实性等与当前内容有关的线索。

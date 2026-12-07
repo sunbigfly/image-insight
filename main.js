@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         图像深读 · Image Insight
 // @namespace    https://github.com/sunbigfly/image-insight
-// @version      1.3.10
+// @version      1.3.11
 // @description  主动解析网页图片与视频字幕，在对应区域旁展示中文理解，并基于页面上下文继续对话。
 // @author       sunbigfly
 // @license      MIT
@@ -118,7 +118,7 @@
   (function() {
     "use strict";
     const APP_NAME = "图像深读";
-    const APP_VERSION = "1.3.10";
+    const APP_VERSION = "1.3.11";
     const ANALYSIS_CONTRACT_VERSION = 21;
     const SUBTITLE_TIMELINE_CONTRACT_VERSION = 2;
     const INSTANCE_ATTRIBUTE = "data-image-insight-host";
@@ -787,17 +787,30 @@
         searchText: `${cleanFamily} ${alias} ${overrides.fullName || ""}`.toLowerCase()
       };
     }
-    function isFontLikelyAvailable(family) {
-      const canvas = document.createElement("canvas");
-      const context = canvas.getContext("2d");
-      if (!context) return false;
+    async function detectCommonFonts() {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const context = document.createElement("canvas").getContext("2d");
+      if (!context) return [];
       const sample = "mmmmmmmmmWWWWW汉字阅读123";
       const measure = (font) => {
         context.font = `72px ${font}`;
         return context.measureText(sample).width;
       };
-      const quoted = quoteFontFamily(family);
-      return measure(`${quoted}, monospace`) !== measure("monospace") || measure(`${quoted}, sans-serif`) !== measure("sans-serif");
+      const monoWidth = measure("monospace");
+      const sansWidth = measure("sans-serif");
+      const detected = [];
+      let deadline = performance.now() + 6;
+      for (const family of COMMON_FONT_FAMILIES) {
+        if (performance.now() >= deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          deadline = performance.now() + 6;
+        }
+        const quoted = quoteFontFamily(family);
+        if (measure(`${quoted}, monospace`) !== monoWidth || measure(`${quoted}, sans-serif`) !== sansWidth) {
+          detected.push(createFontOption(family, { source: "detected" }));
+        }
+      }
+      return detected;
     }
     function getLocalFontQuery() {
       if (typeof unsafeWindow !== "undefined" && typeof unsafeWindow.queryLocalFonts === "function") {
@@ -806,6 +819,7 @@
       if (typeof window.queryLocalFonts === "function") return () => window.queryLocalFonts();
       return null;
     }
+    const fontOptionCollator = new Intl.Collator("zh-CN");
     function mergeFontOptions(...groups) {
       const byFamily = /* @__PURE__ */ new Map();
       groups.flat().filter(Boolean).forEach((option) => {
@@ -816,7 +830,7 @@
       const sourceRank = { system: 0, local: 1, page: 2, detected: 3, current: 4 };
       return [...byFamily.values()].sort((a, b) => {
         const rank = (sourceRank[a.source] ?? 9) - (sourceRank[b.source] ?? 9);
-        return rank || (a.alias || a.family).localeCompare(b.alias || b.family, "zh-CN");
+        return rank || fontOptionCollator.compare(a.alias || a.family, b.alias || b.family);
       });
     }
     function ensureFontOptions() {
@@ -841,9 +855,13 @@
         const option = createFontOption(fontFace.family, { source: "page" });
         if (option) pageFonts.push(option);
       });
-      const detected = COMMON_FONT_FAMILIES.filter(isFontLikelyAvailable).map((family) => createFontOption(family, { source: "detected" }));
-      state.fontOptions = mergeFontOptions(system, pageFonts, detected);
-      state.fontAccessStatus = getLocalFontQuery() ? "展开字体列表后可授权读取本机字体；也可直接使用已检测到的字体。" : "当前浏览器未开放本机字体枚举，已显示网页字体与可检测的常用字体。";
+      state.fontOptions = mergeFontOptions(system, pageFonts);
+      state.fontAccessStatus = getLocalFontQuery() ? "展开字体列表后可授权读取本机字体；也可直接使用已检测到的字体。" : "正在检测可用的常用字体…";
+      void detectCommonFonts().catch(() => []).then((detected) => {
+        state.fontOptions = mergeFontOptions(state.fontOptions, detected);
+        if (!state.fontAccessAttempted) state.fontAccessStatus = "已显示网页字体与可检测的常用字体。";
+        updateAllFontPickerMenus();
+      });
     }
     function ensureCurrentFontOption(value) {
       ensureFontOptions();
@@ -868,17 +886,19 @@
       </button>`).join("");
     }
     function renderFontPicker(kind, fieldName, value) {
-      const selected = ensureCurrentFontOption(value);
+      const primary = primaryFontFamily(value);
+      const selected = state.fontOptions.find((option) => option.cssValue === value || option.family.toLowerCase() === primary.toLowerCase());
+      const label = selected ? fontOptionLabel(selected) : fontAlias(primary) || primary || "选择字体";
       return `
       <div class="ii-font-picker" data-font-picker="${kind}">
         <input name="${fieldName}" type="hidden" value="${escapeHTML(value)}">
         <button class="ii-font-trigger" type="button" data-action="toggle-font-menu" aria-haspopup="listbox" aria-expanded="false" style="font-family:${escapeHTML(value)}">
-          <span>${escapeHTML(fontOptionLabel(selected))}</span>${icon("chevron", 16)}
+          <span>${escapeHTML(label)}</span>${icon("chevron", 16)}
         </button>
         <div class="ii-font-menu" role="listbox" hidden>
           <div class="ii-font-search"><input type="search" data-input="font-search" data-font-kind="${kind}" placeholder="搜索中文名或英文名" aria-label="搜索${kind === "original" ? "原文" : "中文"}字体"></div>
-          <div class="ii-font-status">${escapeHTML(state.fontAccessStatus)}</div>
-          <div class="ii-font-options">${renderFontOptionButtons(kind, value)}</div>
+          <div class="ii-font-status"></div>
+          <div class="ii-font-options"></div>
         </div>
       </div>`;
     }
@@ -1329,14 +1349,15 @@
       if (globalThis.crypto?.randomUUID) return crypto.randomUUID();
       return `ii-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     }
+    const historyDateFormatter = new Intl.DateTimeFormat("zh-CN", {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit"
+    });
     function dateLabel(timestamp) {
       try {
-        return new Intl.DateTimeFormat("zh-CN", {
-          month: "2-digit",
-          day: "2-digit",
-          hour: "2-digit",
-          minute: "2-digit"
-        }).format(new Date(timestamp));
+        return historyDateFormatter.format(new Date(timestamp));
       } catch {
         return "";
       }
@@ -5339,6 +5360,9 @@ ${contextAfter}
     function historyItemKey(id) {
       return `${HISTORY_ITEM_PREFIX}${id}`;
     }
+    const historyRecordCache = /* @__PURE__ */ new Map();
+    let historyIndexRevision = 0;
+    let historyReadInFlight = null;
     function readHistoryIndex() {
       try {
         const value = GM_getValue(HISTORY_INDEX_KEY, "[]");
@@ -5350,10 +5374,12 @@ ${contextAfter}
     }
     function writeHistoryIndex(index) {
       GM_setValue(HISTORY_INDEX_KEY, JSON.stringify(index));
+      historyIndexRevision += 1;
     }
     async function putConversation(conversation) {
       const record = conversationRecord(conversation);
       GM_setValue(historyItemKey(record.id), JSON.stringify(record));
+      historyRecordCache.delete(record.id);
       const index = readHistoryIndex().filter((item) => item.id !== record.id);
       index.unshift({ id: record.id, updatedAt: record.updatedAt });
       writeHistoryIndex(index);
@@ -5372,31 +5398,62 @@ ${contextAfter}
       }, Math.max(0, delay));
       conversationCheckpointTimers.set(conversation.id, timer);
     }
-    async function listConversations() {
+    function listConversations() {
+      historyReadInFlight ??= readHistoryRecords().finally(() => {
+        historyReadInFlight = null;
+      });
+      return historyReadInFlight;
+    }
+    async function readHistoryRecords() {
+      const revision = historyIndexRevision;
       const index = readHistoryIndex().sort((a, b) => b.updatedAt - a.updatedAt);
       const records = [];
       const validIndex = [];
+      let deadline = performance.now() + 6;
       for (const item of index) {
+        if (performance.now() >= deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          if (revision !== historyIndexRevision) return readHistoryRecords();
+          deadline = performance.now() + 6;
+        }
         try {
+          const cached = historyRecordCache.get(item.id);
+          if (cached && cached.updatedAt === item.updatedAt) {
+            records.push(cached.record);
+            validIndex.push({ id: cached.record.id, updatedAt: cached.record.updatedAt || item.updatedAt || 0 });
+            continue;
+          }
           const value = GM_getValue(historyItemKey(item.id), "");
           if (!value) continue;
           const storedRecord = JSON.parse(value);
           const interrupted = storedRecord.status === "loading" && ["queued", "running"].includes(storedRecord.taskState);
-          const partialSubtitle = interrupted && storedRecord.videoPhase === "subtitles" && normalizeSubtitleCues(storedRecord.subtitle?.cues).some((cue) => cue.translationZh);
+          const translatedCues = interrupted && storedRecord.videoPhase === "subtitles" ? normalizeSubtitleCues(storedRecord.subtitle?.cues).filter((cue) => cue.translationZh).length : 0;
           const record = interrupted ? {
             ...storedRecord,
             status: "error",
             taskState: "interrupted",
-            progress: partialSubtitle ? `已保存 ${normalizeSubtitleCues(storedRecord.subtitle.cues).filter((cue) => cue.translationZh).length} 条译文，可从原视频继续生成` : "",
+            progress: translatedCues ? `已保存 ${translatedCues} 条译文，可从原视频继续生成` : "",
             progressPercent: 100,
-            error: partialSubtitle ? "字幕任务已中断，已完成的分段仍保留；回到原视频后可从缺失分段继续。" : "页面刷新中断了这次解析；任务记录已保留，请从原页面继续。"
+            error: translatedCues ? "字幕任务已中断，已完成的分段仍保留；回到原视频后可从缺失分段继续。" : "页面刷新中断了这次解析；任务记录已保留，请从原页面继续。"
           } : storedRecord;
+          if (!record?.id) continue;
+          historyRecordCache.set(item.id, { updatedAt: item.updatedAt, record });
           records.push(record);
           validIndex.push({ id: record.id, updatedAt: record.updatedAt || item.updatedAt || 0 });
         } catch {
         }
       }
-      if (validIndex.length !== index.length) writeHistoryIndex(validIndex);
+      const indexedIds = new Set(index.map((item) => item.id));
+      for (const id of historyRecordCache.keys()) {
+        if (!indexedIds.has(id)) historyRecordCache.delete(id);
+      }
+      if (validIndex.length !== index.length) {
+        const latest = readHistoryIndex().sort((a, b) => b.updatedAt - a.updatedAt);
+        if (latest.length !== index.length || latest.some((item, i) => item.id !== index[i].id || item.updatedAt !== index[i].updatedAt)) {
+          return readHistoryRecords();
+        }
+        writeHistoryIndex(validIndex);
+      }
       return records.sort((a, b) => b.updatedAt - a.updatedAt);
     }
     function invalidateStoredVideoSubtitleCache() {
@@ -5506,6 +5563,7 @@ ${contextAfter}
       if (!merged || records.length < 2) return merged;
       const duplicateIds = new Set(records.map((record) => record.id).filter((id) => id && id !== merged.id));
       GM_setValue(historyItemKey(merged.id), JSON.stringify(merged));
+      historyRecordCache.delete(merged.id);
       duplicateIds.forEach((id) => GM_deleteValue(historyItemKey(id)));
       const index = readHistoryIndex().filter((item) => !duplicateIds.has(item.id) && item.id !== merged.id);
       index.unshift({ id: merged.id, updatedAt: merged.updatedAt });
@@ -5694,6 +5752,7 @@ ${contextAfter}
     }
     async function deleteConversation(id) {
       GM_deleteValue(historyItemKey(id));
+      historyRecordCache.delete(id);
       writeHistoryIndex(readHistoryIndex().filter((item) => item.id !== id));
       invalidateStoredVideoSubtitleCache();
     }
@@ -5701,6 +5760,8 @@ ${contextAfter}
       const index = readHistoryIndex();
       for (const item of index) GM_deleteValue(historyItemKey(item.id));
       GM_deleteValue(HISTORY_INDEX_KEY);
+      historyRecordCache.clear();
+      historyIndexRevision += 1;
       invalidateStoredVideoSubtitleCache();
     }
     async function pruneHistory(existingIndex = readHistoryIndex()) {
@@ -5708,20 +5769,25 @@ ${contextAfter}
       const ordered = [...existingIndex].sort((a, b) => b.updatedAt - a.updatedAt);
       const overflow = ordered.slice(limit);
       if (!overflow.length) return;
-      for (const item of overflow) GM_deleteValue(historyItemKey(item.id));
+      for (const item of overflow) {
+        GM_deleteValue(historyItemKey(item.id));
+        historyRecordCache.delete(item.id);
+      }
       writeHistoryIndex(ordered.slice(0, limit));
       invalidateStoredVideoSubtitleCache();
     }
     async function loadHistory() {
+      if (state.historyLoading) return;
       state.historyLoading = true;
-      renderApp();
+      renderHistoryList();
       try {
+        await new Promise((resolve) => setTimeout(resolve, 0));
         state.history = consolidateStoredVideoHistory(await listConversations());
       } catch (error) {
         showToast(error.message, true);
       } finally {
         state.historyLoading = false;
-        renderApp();
+        renderHistoryList();
       }
     }
     function reasoningConfig() {
@@ -5755,10 +5821,21 @@ ${contextAfter}
         if (!retainedIds.has(task.id) && state.current?.id !== task.id) releaseOwnedPreviewUrls(task);
       });
     }
+    const pendingConversationRenders = /* @__PURE__ */ new Set();
+    let conversationRenderFrame = 0;
     function renderConversationState(conversation) {
-      if (state.open && state.tab === "history") renderApp();
-      else if (state.current?.id === conversation.id) renderApp();
-      else renderBackgroundTask();
+      pendingConversationRenders.add(conversation.id);
+      if (conversationRenderFrame) return;
+      conversationRenderFrame = requestAnimationFrame(() => {
+        conversationRenderFrame = 0;
+        const currentChanged = pendingConversationRenders.has(state.current?.id);
+        pendingConversationRenders.clear();
+        if (state.open && state.tab === "history") {
+          syncAppTabs();
+          renderHistoryList();
+        } else if (state.open && state.tab === "analysis" && currentChanged) renderApp();
+        else if (!state.open) renderBackgroundTask();
+      });
     }
     function cancelledTaskError() {
       const error = new Error("请求已取消。");
@@ -5794,7 +5871,7 @@ ${contextAfter}
         }).finally(() => {
           state.runningAnalysisTaskIds.delete(conversation.id);
           if (conversation.taskState !== "cancelled") conversation.taskState = "settled";
-          renderConversationState(conversation);
+          if (!state.open || state.tab === "history" || conversation.status === "loading") renderConversationState(conversation);
           resolve(conversation);
           refreshAnalysisQueueProgress();
           pumpAnalysisQueue();
@@ -6443,9 +6520,7 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
           }
           rememberCompletedImageAnalysis(conversation);
           if (isVideoTarget(singleItem?.image)) videoSubtitleSessions.delete(singleItem.image);
-          if (state.current?.id === conversation.id) {
-            if (!finishProgressiveAnalysisUI(conversation)) renderApp();
-          } else renderBackgroundTask();
+          if (!finishProgressiveAnalysisUI(conversation)) renderConversationState(conversation);
         } catch (error) {
           subtitlePlaybackGate?.rollback();
           conversation.subtitlePlaybackGate = null;
@@ -6516,13 +6591,18 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
       applyConversationPromptCache(body, conversation);
       if (conversation.responseId) body.previous_response_id = conversation.responseId;
       let streamedAnswer = "";
+      let streamFrame = 0;
       const onDelta = (_delta, fullText) => {
         streamedAnswer = fullText;
-        if (state.current?.id !== conversation.id) return;
-        const target = appRoot.querySelector(".ii-stream-text");
-        if (target) target.innerHTML = renderMarkdown(fullText);
-        const log = appRoot.querySelector(".ii-chat-log");
-        if (log) log.scrollTop = log.scrollHeight;
+        if (streamFrame || !state.open || state.tab !== "analysis" || state.current?.id !== conversation.id) return;
+        streamFrame = requestAnimationFrame(() => {
+          streamFrame = 0;
+          if (!state.open || state.tab !== "analysis" || state.current?.id !== conversation.id) return;
+          const target = appRoot.querySelector(".ii-stream-text");
+          if (target) target.innerHTML = renderMarkdown(streamedAnswer);
+          const log = target?.closest(".ii-chat-log");
+          if (log) log.scrollTop = log.scrollHeight;
+        });
       };
       try {
         let response;
@@ -6559,7 +6639,8 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
 
 [响应中断]`, createdAt: Date.now() });
       } finally {
-        if (state.current?.id === conversation.id) renderApp();
+        cancelAnimationFrame(streamFrame);
+        renderConversationState(conversation);
       }
     }
     function focusDeepClueCard() {
@@ -6585,7 +6666,7 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
       conversation.deepClueProgress = "正在读取图片与基础解析";
       const headerPatched = refreshAnalysisHeaderActions(conversation);
       const stagePatched = updateDeepClueAnalysisUI(conversation);
-      if (!headerPatched || !stagePatched) renderApp();
+      if (!headerPatched || !stagePatched) renderConversationState(conversation);
       focusDeepClueCard();
       try {
         if (!deepClueImageUrl(conversation) && conversation.composition?.kind === "tight-grid") {
@@ -6601,7 +6682,7 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
         if (state.current?.id === conversation.id) {
           const restoredStage = patchCompletedAnalysisStage(conversation);
           const restoredHeader = refreshAnalysisHeaderActions(conversation);
-          if (!restoredStage || !restoredHeader) renderApp();
+          if (!restoredStage || !restoredHeader) renderConversationState(conversation);
           showToast(conversation.deepClueError, true);
         }
         return;
@@ -6688,7 +6769,7 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
           conversation.error = `深度线索已生成，但本地会话保存失败：${storageError.message}`;
         }
         if (state.current?.id === conversation.id) {
-          if (!patchCompletedAnalysisStage(conversation)) renderApp();
+          if (!patchCompletedAnalysisStage(conversation)) renderConversationState(conversation);
           else refreshAnalysisHeaderActions(conversation);
           focusDeepClueCard();
         }
@@ -6700,7 +6781,7 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
         if (state.current?.id === conversation.id) {
           const restoredStage = patchCompletedAnalysisStage(conversation);
           const restoredHeader = refreshAnalysisHeaderActions(conversation);
-          if (!restoredStage || !restoredHeader) renderApp();
+          if (!restoredStage || !restoredHeader) renderConversationState(conversation);
           showToast(conversation.deepClueError, true);
         }
       }
@@ -6820,9 +6901,8 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
       place-items: center;
       padding: 24px;
       background: rgba(23, 32, 51, .58);
-      backdrop-filter: blur(3px);
-      animation: ii-fade .16s ease-out both;
     }
+    .ii-overlay.is-covered { visibility: hidden; content-visibility: hidden; }
     .ii-shell {
       width: min(1280px, calc(100vw - 48px));
       height: min(94vh, 1120px);
@@ -6834,7 +6914,6 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
       border-radius: 22px;
       background: var(--ii-paper);
       box-shadow: 0 28px 80px rgba(12, 17, 30, .34);
-      animation: ii-rise .18s ease-out both;
     }
     .ii-settings-shell { width: min(1240px, calc(100vw - 48px)); height: min(90dvh, 960px); }
     .ii-header {
@@ -6854,6 +6933,7 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
     .ii-brand strong { display: block; font-size: 14px; letter-spacing: .04em; }
     .ii-brand small { display: block; color: var(--ii-muted); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
     .ii-tabs { display: flex; align-self: stretch; gap: 4px; }
+    .ii-tabs[hidden] { display: none; }
     .ii-tab {
       position: relative; min-width: 76px; border: 0; background: transparent; cursor: pointer;
       color: var(--ii-muted); font-weight: 650; font-size: 13px;
@@ -6930,6 +7010,7 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
       border: 1px solid var(--ii-line); border-radius: 16px 16px 16px 5px; background: var(--ii-surface);
       scroll-margin-block: 20px;
     }
+    .ii-image-bubble.is-deferred { content-visibility: auto; contain-intrinsic-block-size: auto 620px; }
     .ii-image-bubble:focus { outline: 2px solid rgba(71,88,214,.5); outline-offset: 3px; }
     .ii-image-head {
       display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 6px 12px;
@@ -7012,30 +7093,29 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
     }
     .ii-loading-preview { position: relative; min-height: 260px; display: grid; place-items: center; overflow: hidden; background: #ebe8e1; }
     .ii-loading-preview img { max-width: 100%; max-height: 430px; opacity: .38; filter: saturate(.4); }
-    .ii-loading-preview.has-progressive { min-height: 150px; transition: min-height .2s ease; }
+    .ii-loading-preview.has-progressive { min-height: 150px; }
     .ii-loading-preview.has-progressive img { max-height: 220px; }
     .ii-loading-preview.has-progressive .ii-loader-ring { width: 30px; height: 30px; margin-bottom: 9px; }
     .ii-loading-preview.has-progressive .ii-loading p { display: none; }
     .ii-loading {
       position: absolute; inset: 0; display: grid; place-items: center; padding: 24px;
-      text-align: center; background: rgba(247,245,240,.72); backdrop-filter: blur(4px);
+      text-align: center; background: rgba(247,245,240,.96);
     }
     .ii-progressive-slot:empty { display: none; }
     .ii-progressive-live { position: relative; border-top: 1px solid var(--ii-line); }
     .ii-progressive-status {
       position: sticky; z-index: 8; top: 0; display: flex; align-items: center; gap: 7px; min-height: 36px;
-      padding: 7px 14px; color: #465299; background: rgba(246,247,255,.92); backdrop-filter: blur(7px);
+      padding: 7px 14px; color: #465299; background: rgba(246,247,255,.97);
       font-size: 10px; font-weight: 750; letter-spacing: .04em;
     }
-    .ii-progressive-dot { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: var(--ii-accent); animation: ii-blink 1s ease-in-out infinite; }
+    .ii-progressive-dot { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: var(--ii-accent); }
     .ii-progressive-status-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .ii-progressive-status .ii-button { min-height: 25px; margin-left: auto; padding: 3px 8px; background: rgba(255,255,255,.72); font-size: 10px; }
     .ii-progressive-live .ii-annotated-stage { padding-top: 12px; border-top: 1px solid rgba(71,88,214,.08); }
     .ii-skeleton-card { min-height: 96px; pointer-events: none; opacity: .7; }
     .ii-skeleton-line {
       display: block; width: 100%; height: 8px; margin: 7px 0; overflow: hidden;
-      border-radius: 999px; background: linear-gradient(90deg, #e9e6df 20%, #f8f7f3 45%, #e9e6df 70%);
-      background-size: 220% 100%; animation: ii-skeleton 1.35s ease-in-out infinite;
+      border-radius: 999px; background: #e9e6df;
     }
     .ii-skeleton-line.short { width: 58%; }
     .ii-region-card.is-streaming { min-height: 96px; }
@@ -7126,7 +7206,7 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
       position: absolute; z-index: 13; top: 9px; right: 9px; display: inline-flex; align-items: center; gap: 4px;
       min-height: 28px; padding: 4px 8px; border: 1px solid rgba(255,255,255,.76); border-radius: 999px;
       color: white; background: rgba(23,32,51,.78); box-shadow: 0 3px 12px rgba(23,32,51,.2);
-      font: 700 10px/1 ui-sans-serif, system-ui, sans-serif; cursor: pointer; backdrop-filter: blur(7px);
+      font: 700 10px/1 ui-sans-serif, system-ui, sans-serif; cursor: pointer;
     }
     .ii-image-resize-reset[hidden] { display: none; }
     .ii-image-resize-reset:hover { background: rgba(23,32,51,.94); }
@@ -7174,7 +7254,7 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
       padding: 8px 10px; visibility: hidden; opacity: 0; transform: translate(-50%, 4px);
       border: 1px solid rgba(255,255,255,.72); border-radius: 9px; color: #f7f8fc; background: rgba(23,32,51,.94);
       box-shadow: 0 10px 28px rgba(10,15,28,.28); font: 11px/1.45 ui-sans-serif, system-ui, sans-serif;
-      text-align: left; pointer-events: none; backdrop-filter: blur(8px); transition: opacity .14s ease, transform .14s ease, visibility .14s;
+      text-align: left; pointer-events: none; transition: opacity .14s ease, transform .14s ease, visibility .14s;
     }
     .ii-marker-tooltip strong, .ii-marker-tooltip span { display: block; }
     .ii-marker-tooltip strong { margin-bottom: 3px; color: white; font-size: 11px; }
@@ -7190,14 +7270,16 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
     .ii-marker.tooltip-right:hover .ii-marker-tooltip, .ii-marker.tooltip-right:focus-visible .ii-marker-tooltip { transform: translate(0, 0); }
     .ii-marker:hover, .ii-marker.is-active { opacity: 1; background: rgba(184,92,56,.8); box-shadow: 0 0 0 3px rgba(184,92,56,.18); }
     .ii-links { position: absolute; inset: 0; z-index: 2; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
-    .ii-link-hit { pointer-events: stroke; cursor: pointer; }
+    .ii-link-hit { fill: none; stroke: transparent; stroke-width: 14; pointer-events: stroke; cursor: pointer; }
+    path.ii-link-line { fill: none; stroke: #858c98; stroke-width: .85; stroke-opacity: .34; }
+    circle.ii-link-line { fill: #858c98; fill-opacity: .46; }
     .ii-link-line { transition: stroke .16s ease, stroke-opacity .16s ease, fill .16s ease, fill-opacity .16s ease; }
     .ii-link-line.is-active { stroke: #626b78; stroke-opacity: .78; }
     circle.ii-link-line.is-active { fill: #626b78; fill-opacity: .78; }
     .ii-region-card {
       position: relative; padding: 10px 11px; min-width: 0; border: 1px solid #d7d2c8;
       border-radius: 9px; background: rgba(255,255,255,.96); box-shadow: 0 2px 8px rgba(31, 36, 52, .06);
-      transition: border-color .16s ease, box-shadow .16s ease, transform .16s ease;
+      transition: border-color .16s ease, transform .16s ease;
     }
     .ii-region-card:focus { outline: none; }
     .ii-region-card:hover, .ii-region-card.is-active { box-shadow: 0 7px 23px rgba(71,88,214,.18); transform: translateY(-1px); }
@@ -7322,7 +7404,7 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
     .ii-inline-error svg { flex: 0 0 auto; margin-top: 1px; }
     .ii-image-viewer {
       position: fixed; z-index: 2147483647; inset: 0; display: grid; grid-template-rows: auto minmax(0, 1fr);
-      color: white; background: rgba(8,12,22,.96); animation: ii-fade .16s ease-out both;
+      color: white; background: rgba(8,12,22,.96);
     }
     .ii-viewer-header {
       position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center;
@@ -7343,7 +7425,7 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
     .ii-viewer-stage { position: relative; min-height: 0; overflow: auto; padding: 0; scrollbar-gutter: stable; }
     .ii-viewer-canvas { min-width: 100%; min-height: 100%; display: grid; place-items: center; padding: 28px 70px; }
     .ii-viewer-image-wrap { position: relative; display: block; flex: 0 0 auto; }
-    .ii-viewer-image { display: block; max-width: none; max-height: none; transform-origin: center; transition: width .12s ease; box-shadow: 0 18px 60px rgba(0,0,0,.42); }
+    .ii-viewer-image { display: block; max-width: none; max-height: none; box-shadow: 0 18px 60px rgba(0,0,0,.42); }
     .ii-viewer-marker {
       position: absolute; z-index: 4; width: 11px; height: 11px; padding: 0; transform: translate(-50%, -50%);
       border: 1px solid rgba(255,255,255,.88); border-radius: 50%; background: rgba(92,111,226,.58);
@@ -7381,13 +7463,13 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
     .ii-viewer-export-status.is-error { color: #ffaaa1; border-color: rgba(255,170,161,.32); }
     .ii-stream-text { overflow-wrap: anywhere; }
     .ii-stream-text:empty::before { content: '正在连接模型…'; color: var(--ii-muted); }
-    .ii-stream-cursor { display: inline-block; width: 7px; height: 1em; margin-left: 3px; vertical-align: -.16em; background: var(--ii-accent); animation: ii-blink .8s steps(1) infinite; }
+    .ii-stream-cursor { display: inline-block; width: 7px; height: 1em; margin-left: 3px; vertical-align: -.16em; background: var(--ii-accent); }
     .ii-stream-stop { display: flex; justify-content: flex-end; margin-top: 9px; }
     .ii-error-actions { display: flex; justify-content: center; gap: 8px; margin-top: 16px; }
     .ii-chat-popover {
       position: absolute; z-index: 30; top: 12px; right: 12px; width: min(520px, calc(100% - 24px));
       padding: 12px; border: 1px solid var(--ii-line); border-radius: 13px; background: rgba(255,255,255,.97);
-      box-shadow: 0 16px 44px rgba(23,32,51,.2); backdrop-filter: blur(10px); animation: ii-rise .16s ease-out both;
+      box-shadow: 0 16px 44px rgba(23,32,51,.2);
     }
     .ii-chat-popover-head { display: flex; align-items: center; gap: 8px; margin-bottom: 9px; }
     .ii-chat-popover-head strong { flex: 1; font-size: 13px; }
@@ -7551,11 +7633,14 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
     .ii-history-tools select { flex: 0 1 170px; min-width: 150px; }
     .ii-history-tools input:focus, .ii-history-tools select:focus { border-color: var(--ii-accent); box-shadow: 0 0 0 3px rgba(71,88,214,.1); }
     .ii-history-list { max-width: 1100px; margin: 0 auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }
-    .ii-history-list > .ii-empty { grid-column: 1 / -1; }
+    .ii-history-list > .ii-empty, .ii-history-more { grid-column: 1 / -1; }
+    .ii-history-more { justify-self: center; }
+    .ii-history-tasks { display: contents; }
     .ii-history-item {
       position: relative; min-width: 0; display: grid; grid-template-rows: 124px auto; gap: 8px;
       padding: 8px; border: 1px solid var(--ii-line); border-radius: 11px; background: var(--ii-surface);
     }
+    .ii-history-item:not(.ii-history-task-item) { content-visibility: auto; contain-intrinsic-block-size: auto 220px; }
     .ii-history-task-item { display: block; padding: 0; overflow: hidden; border-color: #cfd5fa; background: #fafaff; }
     .ii-history-task-entry {
       width: 100%; display: grid; grid-template-rows: 124px auto; gap: 8px; padding: 8px;
@@ -7607,11 +7692,7 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
       outline: 3px solid rgba(71,88,214,.28); outline-offset: 2px;
     }
     @keyframes ii-spin { to { transform: rotate(360deg); } }
-    @keyframes ii-fade { from { opacity: 0; } }
-    @keyframes ii-rise { from { opacity: 0; transform: translateY(10px) scale(.985); } }
     @keyframes ii-toast { from { opacity: 0; transform: translateY(8px); } }
-    @keyframes ii-blink { 50% { opacity: .15; } }
-    @keyframes ii-skeleton { from { background-position: 100% 0; } to { background-position: -120% 0; } }
     @media (max-width: 760px) {
       .ii-overlay {
         align-items: stretch; padding: 0; bottom: auto;
@@ -7619,7 +7700,6 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
       }
       .ii-shell {
         position: relative; width: 100%; height: 100%; border-radius: 0; border: 0;
-        animation-name: ii-fade;
       }
       .ii-header {
         min-height: calc(60px + env(safe-area-inset-top, 0px)); gap: 10px;
@@ -7843,10 +7923,11 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
     .ii-background-task.is-done { animation: ii-task-complete .55s cubic-bezier(.2,.8,.2,1) both; }
     .ii-background-task.is-done .ii-task-ring-value { stroke: #73d69f; }
     .ii-background-task.is-done .ii-task-thumbnail { opacity: 1; filter: none; }
+    .ii-task-thumbnail[hidden], .ii-task-count[hidden] { display: none; }
     .ii-background-task.is-error .ii-task-ring-value { stroke: #ff8f84; }
     .ii-image-flight {
       position: fixed; z-index: 20; margin: 0; object-fit: cover; pointer-events: none;
-      box-shadow: 0 12px 38px rgba(12,17,30,.34); will-change: left, top, width, height, opacity, filter, border-radius;
+      box-shadow: 0 12px 38px rgba(12,17,30,.34); transform-origin: top left;
     }
     @keyframes ii-pop { from { opacity: 0; transform: scale(.88); } }
     @keyframes ii-task-complete { 45% { transform: scale(1.16); box-shadow: 0 0 0 8px rgba(115,214,159,.18), 0 10px 32px rgba(12,17,30,.3); } }
@@ -7917,11 +7998,12 @@ ${context.raw}`).join("\n\n").slice(0, MAX_CONTEXT_CHARS * 2),
       background: transparent;
     }
     .ii-host-follow-progress-track > span {
-      display: block; width: var(--ii-host-progress, 4%); height: 100%;
-      border-right: 1px solid rgba(174,184,255,.34); background: rgba(131,144,244,.2); transition: width 1s linear;
+      display: block; width: 100%; height: 100%; transform-origin: left;
+      transform: scaleX(var(--ii-host-progress, .04)); transition: transform 1s linear;
+      border-right: 1px solid rgba(174,184,255,.34); background: rgba(131,144,244,.2);
     }
     .ii-host-follow-progress-track.is-indeterminate > span {
-      width: 34%; animation: ii-host-follow-progress 1.2s ease-in-out infinite;
+      width: 34%; transform: none; transition: none; animation: ii-host-follow-progress 1.2s ease-in-out infinite;
     }
     .ii-host-follow-rail {
       position: fixed; z-index: 6; display: flex; flex-direction: column; gap: 10px; min-width: 0;
@@ -8183,7 +8265,9 @@ ${HOST_FOLLOW_CSS}`;
       appRoot.addEventListener("submit", handleAppSubmit);
       appRoot.addEventListener("input", handleAppInput);
       appRoot.addEventListener("change", handleAppChange);
+      appRoot.addEventListener("scroll", handleAppScroll, { capture: true, passive: true });
       appRoot.addEventListener("focusin", handleAppFocusIn);
+      appRoot.addEventListener("pointerover", (event) => showRegionTooltip(event.target.closest?.(".ii-marker")));
       appRoot.addEventListener("keydown", handleAppKeydown);
       appRoot.addEventListener("keypress", stopAppKeyboardEventPropagation);
       appRoot.addEventListener("keyup", stopAppKeyboardEventPropagation);
@@ -8198,7 +8282,10 @@ ${HOST_FOLLOW_CSS}`;
       appRoot.addEventListener("pointercancel", handleChatSelectionPointerCancel);
       appRoot.addEventListener("scroll", scheduleHostedVideoLayout, true);
       appRoot.addEventListener("load", (event) => {
-        if (event.target?.classList?.contains("ii-preview-image")) setupConnectors();
+        if (event.target?.classList?.contains("ii-preview-image")) {
+          const stage = event.target.closest(".ii-annotated-stage");
+          if (stage) scheduleConnectorLayout(stage);
+        }
         if (event.target?.classList?.contains("ii-viewer-image")) {
           updateViewerImageSize();
           const item = state.previewGallery[state.previewIndex];
@@ -8596,20 +8683,12 @@ ${HOST_FOLLOW_CSS}`;
       });
       hoverRoot.appendChild(flight);
       const finalSize = 42;
+      const x = targetRect.left + (targetRect.width - finalSize) / 2 - sourceRect.left;
+      const y = targetRect.top + (targetRect.height - finalSize) / 2 - sourceRect.top;
       const animation = flight.animate([
-        { opacity: 0.72, filter: "grayscale(0)", offset: 0 },
-        { opacity: 0.46, filter: "grayscale(.5) blur(.2px)", offset: 0.7 },
-        {
-          left: `${targetRect.left + (targetRect.width - finalSize) / 2}px`,
-          top: `${targetRect.top + (targetRect.height - finalSize) / 2}px`,
-          width: `${finalSize}px`,
-          height: `${finalSize}px`,
-          borderRadius: "13px",
-          opacity: 0,
-          filter: "saturate(.78) contrast(1.08) brightness(.82) blur(1px)",
-          offset: 1
-        }
-      ], { duration: 560, easing: "cubic-bezier(.22,.75,.18,1)", fill: "forwards" });
+        { opacity: 0.72, transform: "none" },
+        { opacity: 0, transform: `translate(${x}px, ${y}px) scale(${finalSize / sourceRect.width}, ${finalSize / sourceRect.height})` }
+      ], { duration: 180, easing: "ease-out", fill: "forwards" });
       animation.finished.catch(() => {
       }).finally(() => flight.remove());
     }
@@ -8772,11 +8851,16 @@ ${HOST_FOLLOW_CSS}`;
     function renderBackgroundTask() {
       renderHostFollowSurface();
       if (!backgroundTaskButton) return;
+      if (state.open) {
+        if (backgroundTaskButton.firstChild) backgroundTaskButton.replaceChildren();
+        backgroundTaskButton.className = "ii-background-task";
+        return;
+      }
       const conversations = backgroundTaskConversations();
       const conversation = conversations[0];
-      if (state.open || !conversation) {
+      if (!conversation) {
         backgroundTaskButton.className = "ii-background-task";
-        backgroundTaskButton.replaceChildren();
+        if (backgroundTaskButton.firstChild) backgroundTaskButton.replaceChildren();
         return;
       }
       const busy = isConversationBusy(conversation);
@@ -8792,12 +8876,22 @@ ${HOST_FOLLOW_CSS}`;
       backgroundTaskButton.disabled = false;
       backgroundTaskButton.tabIndex = 0;
       backgroundTaskButton.setAttribute("aria-disabled", "false");
-      backgroundTaskButton.innerHTML = `
-      <span class="ii-task-visual" aria-hidden="true">
-        <svg class="ii-task-ring" viewBox="0 0 42 42"><circle class="ii-task-ring-track" cx="21" cy="21" r="18.5" pathLength="100"></circle><circle class="ii-task-ring-value" cx="21" cy="21" r="18.5" pathLength="100" stroke-dasharray="100" stroke-dashoffset="${100 - percent}"></circle></svg>
-        ${previewUrl ? `<img class="ii-task-thumbnail" src="${escapeHTML(previewUrl)}" alt="">` : ""}
-        ${conversations.length > 1 ? `<span class="ii-task-count">${conversations.length}</span>` : ""}
-      </span>`;
+      if (!backgroundTaskButton.firstChild) {
+        backgroundTaskButton.innerHTML = `
+        <span class="ii-task-visual" aria-hidden="true">
+          <svg class="ii-task-ring" viewBox="0 0 42 42"><circle class="ii-task-ring-track" cx="21" cy="21" r="18.5" pathLength="100"></circle><circle class="ii-task-ring-value" cx="21" cy="21" r="18.5" pathLength="100" stroke-dasharray="100"></circle></svg>
+          <img class="ii-task-thumbnail" alt="" hidden>
+          <span class="ii-task-count" hidden></span>
+        </span>`;
+      }
+      backgroundTaskButton.querySelector(".ii-task-ring-value").setAttribute("stroke-dashoffset", String(100 - percent));
+      const thumbnail = backgroundTaskButton.querySelector(".ii-task-thumbnail");
+      if (previewUrl && thumbnail.getAttribute("src") !== previewUrl) thumbnail.src = previewUrl;
+      thumbnail.hidden = !previewUrl;
+      if (!previewUrl) thumbnail.removeAttribute("src");
+      const count = backgroundTaskButton.querySelector(".ii-task-count");
+      count.hidden = conversations.length <= 1;
+      if (!count.hidden) count.textContent = String(conversations.length);
       backgroundTaskButton.setAttribute("aria-label", label);
       backgroundTaskButton.title = label;
     }
@@ -8918,6 +9012,7 @@ ${HOST_FOLLOW_CSS}`;
       });
     }
     function clearHostFollowSurface() {
+      if (!hostFollowConversation && !hostFollowTarget && !hostFollowMount?.firstChild) return;
       stopHostFollowElapsedTimer();
       if (hostFollowLayoutFrame) cancelAnimationFrame(hostFollowLayoutFrame);
       hostFollowLayoutFrame = 0;
@@ -8976,7 +9071,7 @@ ${HOST_FOLLOW_CSS}`;
       if (elapsedLabel) elapsedLabel.textContent = elapsed.text;
       const progressTrack = header.querySelector(".ii-host-follow-progress-track");
       progressTrack?.classList.toggle("is-indeterminate", !progress.determinate);
-      progressTrack?.firstElementChild?.style.setProperty("--ii-host-progress", `${progress.value}%`);
+      progressTrack?.firstElementChild?.style.setProperty("--ii-host-progress", String(progress.value / 100));
       return true;
     }
     function hostFollowEntryNode(entry) {
@@ -9093,7 +9188,7 @@ ${HOST_FOLLOW_CSS}`;
       if (!conversationChanged && existingSurface && patchHostFollowSurface(conversation, analysis)) {
         hostFollowAnalysisSnapshot = analysis;
         hostFollowStatusKey = statusKey;
-        positionHostFollowSurface();
+        scheduleHostFollowLayout();
         return;
       }
       hostFollowAnalysisSnapshot = analysis;
@@ -9123,7 +9218,7 @@ ${HOST_FOLLOW_CSS}`;
             <button class="ii-host-follow-header-button" type="button" data-host-follow-action="open" aria-label="在完整浮窗中查看" title="在完整浮窗中查看">${icon("external", 14)}</button>
             <button class="ii-host-follow-header-button" type="button" data-host-follow-action="dismiss" aria-label="收起就地卡片" title="收起就地卡片">${icon("close", 14)}</button>
           </span>
-          <span class="ii-host-follow-progress-track${headerProgress.determinate ? "" : " is-indeterminate"}" aria-hidden="true"><span style="--ii-host-progress:${headerProgress.value}%"></span></span>
+          <span class="ii-host-follow-progress-track${headerProgress.determinate ? "" : " is-indeterminate"}" aria-hidden="true"><span style="--ii-host-progress:${headerProgress.value / 100}"></span></span>
         </header>
         <div class="ii-host-follow-rail ii-host-follow-left">${left.map((entry) => entryMarkup.get(entry.key)).join("")}</div>
         <div class="ii-host-follow-rail ii-host-follow-right">${right.map((entry) => entryMarkup.get(entry.key)).join("")}</div>
@@ -9276,13 +9371,13 @@ ${HOST_FOLLOW_CSS}`;
       const surface = hostFollowMount?.querySelector(".ii-host-follow-layer");
       const svg = surface?.querySelector(".ii-host-follow-links");
       if (!surface || !svg || surface.classList.contains("is-bottom")) {
-        svg?.replaceChildren();
+        if (svg?.firstChild) svg.replaceChildren();
         return;
       }
-      svg.setAttribute("viewBox", `0 0 ${innerWidth} ${innerHeight}`);
-      svg.replaceChildren();
+      const markers = new Map(Array.from(surface.querySelectorAll("[data-host-marker-id]"), (marker) => [marker.dataset.hostMarkerId, marker]));
+      const fragment = document.createDocumentFragment();
       surface.querySelectorAll("[data-host-region-id]").forEach((card) => {
-        const marker = [...surface.querySelectorAll("[data-host-marker-id]")].find((item) => item.dataset.hostMarkerId === card.dataset.hostRegionId);
+        const marker = markers.get(card.dataset.hostRegionId);
         if (!marker || marker.style.display === "none") return;
         const markerRect = marker.getBoundingClientRect();
         const cardRect = card.getBoundingClientRect();
@@ -9303,8 +9398,10 @@ ${HOST_FOLLOW_CSS}`;
         end.setAttribute("r", "2.3");
         end.setAttribute("class", "ii-host-follow-link-end");
         end.dataset.regionId = card.dataset.hostRegionId;
-        svg.append(path, end);
+        fragment.append(path, end);
       });
+      svg.setAttribute("viewBox", `0 0 ${innerWidth} ${innerHeight}`);
+      svg.replaceChildren(fragment);
     }
     function setHostFollowRegionActive(regionId, active) {
       const surface = hostFollowMount?.querySelector(".ii-host-follow-layer");
@@ -9491,10 +9588,13 @@ ${HOST_FOLLOW_CSS}`;
     function balancedColumnSplit(items, heightOf) {
       if (items.length <= 1) return items.length;
       const heights = items.map((item) => Math.max(1, Number(heightOf(item)) || 1));
+      const totalHeight = heights.reduce((sum, height) => sum + height, 0);
+      let leftContentHeight = 0;
       let best = { index: 1, difference: Infinity };
       for (let index = 1; index < items.length; index += 1) {
-        const leftHeight = heights.slice(0, index).reduce((sum, height) => sum + height, 0) + Math.max(0, index - 1) * 10;
-        const rightHeight = heights.slice(index).reduce((sum, height) => sum + height, 0) + Math.max(0, items.length - index - 1) * 10;
+        leftContentHeight += heights[index - 1];
+        const leftHeight = leftContentHeight + (index - 1) * 10;
+        const rightHeight = totalHeight - leftContentHeight + (items.length - index - 1) * 10;
         const difference = Math.abs(leftHeight - rightHeight);
         if (difference < best.difference) best = { index, difference };
       }
@@ -9723,6 +9823,7 @@ ${HOST_FOLLOW_CSS}`;
     function renderAnnotatedStage(image, analysis, imageIndex, options = {}) {
       const streaming = Boolean(options.streaming);
       const deepClueLoading = Boolean(options.deepClueLoading);
+      const narrow = matchMedia("(max-width: 760px)").matches;
       const regions = regionsForPreview(image, analysis?.regions || []);
       const indexed = regions.map((region, index) => ({ region, index }));
       const regionEntries = indexed.map(({ region, index }) => ({
@@ -9769,10 +9870,6 @@ ${HOST_FOLLOW_CSS}`;
         const label = region.label_zh || `区域 ${index + 1}`;
         return `<button class="ii-marker ${tooltipClass}" type="button" data-action="focus-region" data-image-index="${imageIndex}" data-index="${index}" data-region-id="${escapeHTML(region.id)}" aria-label="查看图片 ${imageIndex + 1} 的区域 ${index + 1}：${escapeHTML(label)}" style="left:${x}%;top:${y}%">
         <span class="ii-marker-number">${index + 1}</span>
-        <span class="ii-marker-tooltip" role="tooltip">
-          <strong>${escapeHTML(label)}</strong>
-          ${renderRegionTextBlocks(region, true, false)}
-        </span>
       </button>`;
       }).join("");
       const keepSkeleton = streaming && regions.length < 4;
@@ -9786,12 +9883,11 @@ ${HOST_FOLLOW_CSS}`;
         <svg class="ii-links" aria-hidden="true"></svg>
         <div class="ii-stage-grid${sidePacked ? ` is-side-packed cards-${packedSide}` : ""}">
           <div class="ii-region-column left">
-            ${left.map((entry) => renderEntry(entry, "left")).join("")}
-            ${Array.from({ length: leftSkeletons }, renderSkeletonRegionCard).join("")}
+            ${narrow ? "" : left.map((entry) => renderEntry(entry, "left")).join("") + Array.from({ length: leftSkeletons }, renderSkeletonRegionCard).join("")}
           </div>
           <div class="ii-image-center">
             <div class="ii-image-frame">
-              <img class="ii-preview-image" src="${escapeHTML(previewUrl)}" ${fallbackUrl && fallbackUrl !== previewUrl ? `data-fallback-source="${escapeHTML(fallbackUrl)}"` : ""} alt="当前解析图片预览" data-action="open-image-preview" data-image-index="${imageIndex}" title="点击全屏查看原图">
+              <img class="ii-preview-image" decoding="async" ${imageIndex > 0 ? 'loading="lazy"' : ""} src="${escapeHTML(previewUrl)}" ${fallbackUrl && fallbackUrl !== previewUrl ? `data-fallback-source="${escapeHTML(fallbackUrl)}"` : ""} alt="当前解析图片预览" data-action="open-image-preview" data-image-index="${imageIndex}" title="点击全屏查看原图">
               ${markers}
               ${renderChatSelectionLayer(imageIndex)}
               <button class="ii-image-resize-handle top" type="button" data-image-resize-edge="top" aria-label="从上边缩放图片" title="拖动缩放图片；双击恢复默认大小"></button>
@@ -9803,16 +9899,13 @@ ${HOST_FOLLOW_CSS}`;
             <button class="ii-mobile-preview-hint" type="button" data-action="open-image-preview" data-image-index="${imageIndex}">查看原图</button>
           </div>
           <div class="ii-region-column right">
-            ${right.map((entry) => renderEntry(entry, "right")).join("")}
-            ${Array.from({ length: rightSkeletons }, renderSkeletonRegionCard).join("")}
+            ${narrow ? "" : right.map((entry) => renderEntry(entry, "right")).join("") + Array.from({ length: rightSkeletons }, renderSkeletonRegionCard).join("")}
           </div>
           <div class="ii-below-card-list">
-            ${below.map((entry) => renderEntry(entry, "below")).join("")}
+            ${narrow ? "" : below.map((entry) => renderEntry(entry, "below")).join("")}
           </div>
           <div class="ii-mobile-region-list">
-            ${indexed.map(({ region, index }) => renderRegionCard(region, index, "mobile", imageIndex, streaming)).join("")}
-            ${insightCards.map((card) => card.html).join("")}
-            ${Array.from({ length: mobileSkeletons }, renderSkeletonRegionCard).join("")}
+            ${narrow ? indexed.map(({ region, index }) => renderRegionCard(region, index, "mobile", imageIndex, streaming)).join("") + insightCards.map((card) => card.html).join("") + Array.from({ length: mobileSkeletons }, renderSkeletonRegionCard).join("") : ""}
           </div>
         </div>
       </div>`;
@@ -9838,12 +9931,13 @@ ${HOST_FOLLOW_CSS}`;
       const currentGrid = currentStage.querySelector(".ii-stage-grid");
       const nextGrid = nextStage.querySelector(".ii-stage-grid");
       if (!currentFrame || !nextFrame || !currentGrid || !nextGrid) return false;
-      const selectors = [".ii-links", ".ii-region-column.left", ".ii-region-column.right", ".ii-below-card-list", ".ii-mobile-region-list"];
+      const selectors = [".ii-region-column.left", ".ii-region-column.right", ".ii-below-card-list", ".ii-mobile-region-list"];
       const contentPairs = selectors.map((selector) => [currentStage.querySelector(selector), nextStage.querySelector(selector)]);
       if (contentPairs.some(([current, next]) => !current || !next)) return false;
       currentStage.className = nextStage.className;
       currentGrid.className = nextGrid.className;
       contentPairs.forEach(([current, next]) => current.replaceChildren(...next.childNodes));
+      if (regionTooltip && currentFrame.contains(regionTooltip)) regionTooltip = null;
       currentFrame.querySelectorAll(":scope > .ii-marker").forEach((marker) => marker.remove());
       const selectionLayer = currentFrame.querySelector(":scope > .ii-chat-selection-layer");
       nextFrame.querySelectorAll(":scope > .ii-marker").forEach((marker) => currentFrame.insertBefore(marker, selectionLayer));
@@ -9871,7 +9965,7 @@ ${HOST_FOLLOW_CSS}`;
         }
         hasRenderedStage ||= Boolean(html);
       });
-      if (hasRenderedStage) requestAnimationFrame(setupConnectors);
+      if (hasRenderedStage) setupConnectors();
     }
     function finishProgressiveAnalysisUI(conversation) {
       if (state.current?.id !== conversation.id || !state.open || state.tab !== "analysis" || !appRoot) return false;
@@ -9979,34 +10073,53 @@ ${HOST_FOLLOW_CSS}`;
       const conversation = state.current;
       if (!conversation) return;
       const images = conversation.images || (conversation.image ? [conversation.image] : []);
-      const currentItems = images.map((image, index) => previewItemFromImage(
+      const gallery = images.map((image, index) => previewItemFromImage(
         image,
         conversation.analysis?.images?.[index],
         conversation,
         index,
         true
       )).filter(Boolean);
+      state.previewGallery = gallery;
+      const selectedIndex = gallery.findIndex((item2) => item2.imageIndex === imageIndex);
+      state.previewIndex = Math.max(0, selectedIndex);
+      state.previewZoom = 1;
+      mountImageViewer();
+      await new Promise((resolve) => setTimeout(resolve, 0));
       let records = [];
       try {
         records = await listConversations();
       } catch {
       }
-      if (state.current?.id !== conversation.id) return;
-      const seen = new Set(currentItems.map((item) => item.fingerprint));
+      if (state.previewGallery !== gallery || state.current?.id !== conversation.id) return;
+      const seen = new Set(gallery.map((item2) => item2.fingerprint));
       const historyItems = [];
-      records.filter((record) => record.id !== conversation.id).forEach((record) => {
+      let deadline = performance.now() + 6;
+      for (const record of records) {
+        if (record.id === conversation.id) continue;
+        if (performance.now() >= deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          if (state.previewGallery !== gallery || state.current?.id !== conversation.id) return;
+          deadline = performance.now() + 6;
+        }
         const recordImages = record.images || (record.image ? [record.image] : []);
         recordImages.forEach((image, index) => {
-          const item = previewItemFromImage(image, record.analysis?.images?.[index], record, index, false);
-          if (!item || seen.has(item.fingerprint)) return;
-          seen.add(item.fingerprint);
-          historyItems.push(item);
+          const item2 = previewItemFromImage(image, record.analysis?.images?.[index], record, index, false);
+          if (!item2 || seen.has(item2.fingerprint)) return;
+          seen.add(item2.fingerprint);
+          historyItems.push(item2);
         });
-      });
-      state.previewGallery = [...currentItems, ...historyItems];
-      state.previewIndex = clamp(imageIndex, 0, Math.max(0, currentItems.length - 1));
-      state.previewZoom = 1;
-      mountImageViewer();
+      }
+      if (!historyItems.length) return;
+      gallery.push(...historyItems);
+      const viewer = appRoot.querySelector("[data-image-viewer]");
+      if (!viewer) {
+        mountImageViewer();
+        return;
+      }
+      const item = gallery[state.previewIndex];
+      viewer.querySelector(".ii-viewer-title small").textContent = `${item.subtitle || "图片预览"} · ${state.previewIndex + 1} / ${gallery.length}`;
+      viewer.querySelector('[data-action="preview-next"]').disabled = state.previewIndex >= gallery.length - 1;
     }
     function renderViewerMarkers(item) {
       const regions = regionsForPreview(item, item.analysis?.regions || []);
@@ -10055,9 +10168,16 @@ ${HOST_FOLLOW_CSS}`;
     function mountImageViewer() {
       appRoot.querySelector("[data-image-viewer]")?.remove();
       if (!state.previewGallery[state.previewIndex]) return;
+      const overlay = appMount.querySelector(".ii-overlay");
+      if (overlay && !overlay.inert) {
+        overlay.inert = true;
+        overlay.classList.add("is-covered");
+        stopConnectorLayout();
+      }
       appMount.insertAdjacentHTML("beforeend", renderImageViewer());
       appRoot.querySelector("[data-image-viewer]")?.focus({ preventScroll: true });
-      requestAnimationFrame(updateViewerImageSize);
+      scheduleHostedVideoLayout();
+      scheduleViewerImageSize();
     }
     function focusAnalysisImage(imageIndex) {
       requestAnimationFrame(() => {
@@ -10121,11 +10241,11 @@ ${HOST_FOLLOW_CSS}`;
         };
         conversation.image = conversation.images[0];
         conversation.composition = conversation.images[0].composition;
-        renderApp();
+        renderConversationState(conversation);
       } catch {
         storedImage.previewRestoring = false;
         storedImage.previewRestoreFailed = true;
-        if (state.current?.id === conversation.id) renderApp();
+        if (state.current?.id === conversation.id) renderConversationState(conversation);
       }
     }
     function restoreStoredConversation(record) {
@@ -10194,6 +10314,8 @@ ${HOST_FOLLOW_CSS}`;
         deepClueError: "",
         element: liveVideoTarget,
         elements: liveVideoTarget ? [liveVideoTarget] : [],
+        messages: Array.isArray(record.messages) ? [...record.messages] : [],
+        analysis: Array.isArray(record.analysis?.images) ? { ...record.analysis, images: record.analysis.images.map((image) => ({ ...image })) } : record.analysis,
         images,
         image: images[0] || null
       };
@@ -10224,7 +10346,7 @@ ${HOST_FOLLOW_CSS}`;
       conversation.image = conversation.images[0] || null;
       if (changed) void putConversation(conversation).catch(() => {
       });
-      renderApp();
+      renderConversationState(conversation);
     }
     function closeImagePreview({ restoreSelection = true } = {}) {
       const selectedItem = state.previewGallery[state.previewIndex] || null;
@@ -10232,6 +10354,15 @@ ${HOST_FOLLOW_CSS}`;
       state.previewIndex = 0;
       state.previewZoom = 1;
       appRoot.querySelector("[data-image-viewer]")?.remove();
+      const overlay = appMount?.querySelector(".ii-overlay.is-covered");
+      if (overlay) {
+        overlay.inert = false;
+        overlay.classList.remove("is-covered");
+        if (restoreSelection) {
+          setupConnectors();
+          scheduleHostedVideoLayout();
+        }
+      }
       if (!restoreSelection || !selectedItem?.conversation) return;
       const changedConversation = selectedItem.conversationId !== state.current?.id;
       if (changedConversation && !restoreStoredConversation(selectedItem.conversation)) return;
@@ -10243,8 +10374,10 @@ ${HOST_FOLLOW_CSS}`;
       const stage = appRoot.querySelector(".ii-viewer-stage");
       const image = stage?.querySelector(".ii-viewer-image");
       if (!stage || !image || !image.naturalWidth || !image.naturalHeight) return;
-      const availableWidth = Math.max(120, stage.clientWidth - 32);
-      const availableHeight = Math.max(120, stage.clientHeight - 32);
+      const stageWidth = stage.clientWidth;
+      const stageHeight = stage.clientHeight;
+      const availableWidth = Math.max(120, stageWidth - 32);
+      const availableHeight = Math.max(120, stageHeight - 32);
       const item = state.previewGallery[state.previewIndex];
       const fitScale = item?.composition?.kind === "tight-grid" ? Math.min(1, availableWidth / image.naturalWidth) : Math.min(1, availableWidth / image.naturalWidth, availableHeight / image.naturalHeight);
       const width = Math.max(1, Math.round(image.naturalWidth * fitScale * state.previewZoom));
@@ -10258,13 +10391,21 @@ ${HOST_FOLLOW_CSS}`;
       }
       const canvas = image.closest(".ii-viewer-canvas");
       if (canvas) {
-        canvas.style.width = `${Math.max(stage.clientWidth, width + 140)}px`;
-        canvas.style.height = `${Math.max(stage.clientHeight, height + 56)}px`;
+        canvas.style.width = `${Math.max(stageWidth, width + 140)}px`;
+        canvas.style.height = `${Math.max(stageHeight, height + 56)}px`;
       }
     }
     function changePreviewZoom(nextZoom) {
       state.previewZoom = clamp(nextZoom, 0.5, 4);
-      updateViewerImageSize();
+      scheduleViewerImageSize();
+    }
+    let viewerResizeFrame = 0;
+    function scheduleViewerImageSize() {
+      if (viewerResizeFrame) return;
+      viewerResizeFrame = requestAnimationFrame(() => {
+        viewerResizeFrame = 0;
+        updateViewerImageSize();
+      });
     }
     function navigateImagePreview(direction) {
       const nextIndex = clamp(state.previewIndex + direction, 0, Math.max(0, state.previewGallery.length - 1));
@@ -10754,7 +10895,7 @@ ${HOST_FOLLOW_CSS}`;
         });
         return;
       }
-      if (!(preserveHostTree ? player?.isConnected : portal?.isConnected) || !slot?.isConnected) {
+      if (!(preserveHostTree ? player?.isConnected : portal?.isConnected) || !slot?.isConnected || appMount?.querySelector(".ii-overlay.is-covered")) {
         if (preserveHostTree && player?.matches?.(":popover-open")) {
           try {
             player.hidePopover();
@@ -10832,7 +10973,7 @@ ${HOST_FOLLOW_CSS}`;
       hostedVideoPlayers.forEach(positionHostedVideoPlayer);
     }
     function scheduleHostedVideoLayout() {
-      if (hostedVideoLayoutFrame) cancelAnimationFrame(hostedVideoLayoutFrame);
+      if (hostedVideoLayoutFrame || !hostedVideoPlayers.size) return;
       hostedVideoLayoutFrame = requestAnimationFrame(layoutHostedVideoPlayers);
     }
     function restoreHostedVideoPlayer(record) {
@@ -11804,7 +11945,7 @@ ${HOST_FOLLOW_CSS}`;
         </div>`;
       }
       return `
-      <section class="ii-image-bubble" data-image-index="${imageIndex}" tabindex="-1">
+      <section class="ii-image-bubble${imageIndex > 1 && !isVideo ? " is-deferred" : ""}" data-image-index="${imageIndex}" tabindex="-1">
         ${head}
         ${body}
         ${renderAnalysisMetrics(conversation.analysisMetrics)}
@@ -11846,23 +11987,29 @@ ${HOST_FOLLOW_CSS}`;
           ${conversation.error && ready ? `<div class="ii-inline-error">${icon("alert", 16)}<span>${escapeHTML(conversation.error)}</span></div>` : ""}
           ${conversation.status === "chat-loading" ? `<div class="ii-message-row assistant"><div class="ii-bubble"><div class="ii-stream-text"></div><span class="ii-stream-cursor" aria-hidden="true"></span><div class="ii-stream-stop"><button class="ii-button" type="button" data-action="cancel">${icon("stop", 14)}停止</button></div></div></div>` : ""}
         </div>
-        ${ready && state.chatComposerOpen ? `
-          <aside class="ii-chat-popover" aria-label="围绕图片继续提问">
-            <div class="ii-chat-popover-head">
-              ${icon("message", 16)}
-              <strong>围绕图片继续提问</strong>
-              <button class="ii-icon-button" type="button" data-action="toggle-chat-composer" aria-label="收起对话入口">${icon("close", 16)}</button>
-            </div>
-            <div class="ii-chat-selection-tools">
-              ${renderChatSelectionToolButtons()}
-              ${state.chatSelection ? `<span class="ii-chat-selection-label">${escapeHTML(chatSelectionLabel(state.chatSelection))}</span><button class="ii-icon-button" type="button" data-action="clear-chat-selection" aria-label="清除图片位置" title="清除图片位置">${icon("close", 14)}</button>` : `<span class="ii-chat-selection-label">${escapeHTML(chatSelectionToolHint())}</span>`}
-            </div>
-            <form class="ii-composer" data-form="chat">
-              <textarea name="message" rows="2" maxlength="4000" placeholder="输入问题；已选位置可直接发送" aria-label="输入图片相关问题"></textarea>
-              <button class="ii-button primary square" type="submit" aria-label="发送">${icon("send", 18)}</button>
-            </form>
-          </aside>` : ""}
+        ${ready && state.chatComposerOpen ? renderChatComposer() : ""}
       </div>`;
+    }
+    function renderChatSelectionTools() {
+      return `${renderChatSelectionToolButtons()}
+      ${state.chatSelection ? `<span class="ii-chat-selection-label">${escapeHTML(chatSelectionLabel(state.chatSelection))}</span><button class="ii-icon-button" type="button" data-action="clear-chat-selection" aria-label="清除图片位置" title="清除图片位置">${icon("close", 14)}</button>` : `<span class="ii-chat-selection-label">${escapeHTML(chatSelectionToolHint())}</span>`}`;
+    }
+    function renderChatComposer() {
+      return `
+    <aside class="ii-chat-popover" aria-label="围绕图片继续提问">
+      <div class="ii-chat-popover-head">
+        ${icon("message", 16)}
+        <strong>围绕图片继续提问</strong>
+        <button class="ii-icon-button" type="button" data-action="toggle-chat-composer" aria-label="收起对话入口">${icon("close", 16)}</button>
+      </div>
+      <div class="ii-chat-selection-tools">
+        ${renderChatSelectionTools()}
+      </div>
+      <form class="ii-composer" data-form="chat">
+        <textarea name="message" rows="2" maxlength="4000" placeholder="输入问题；已选位置可直接发送" aria-label="输入图片相关问题"></textarea>
+        <button class="ii-button primary square" type="submit" aria-label="发送">${icon("send", 18)}</button>
+      </form>
+    </aside>`;
     }
     function conversationPostUrl(conversation) {
       const images = conversation?.images || (conversation?.image ? [conversation.image] : []);
@@ -11959,10 +12106,6 @@ ${HOST_FOLLOW_CSS}`;
     function renderSettings() {
       const config = state.config;
       const settingsSection = ["api", "images", "captions", "sites", "appearance"].includes(state.settingsSection) ? state.settingsSection : "api";
-      const availableModels = unique([config.model, ...state.models]);
-      const modelOptions = renderModelOptions(availableModels, config.model);
-      const availableTranscriptionModels = unique([config.transcriptionModel, ...state.transcriptionModels]);
-      const transcriptionModelOptions = renderModelOptions(availableTranscriptionModels, config.transcriptionModel, "select-transcription-model");
       const siteStatus = currentSiteStatus();
       return `
       <div class="ii-settings">
@@ -11998,7 +12141,7 @@ ${HOST_FOLLOW_CSS}`;
                 <div class="ii-model-picker">
                   <input id="ii-model" name="model" type="hidden" value="${escapeHTML(config.model)}">
                   <button class="ii-model-trigger" type="button" data-action="toggle-model-menu" aria-haspopup="listbox" aria-expanded="false"><span>${escapeHTML(config.model || "请先获取模型")}</span>${icon("chevron", 17)}</button>
-                  <div class="ii-model-menu" role="listbox" hidden>${modelOptions || '<div class="ii-model-empty">打开设置后将自动获取模型列表。</div>'}</div>
+                  <div class="ii-model-menu" role="listbox" hidden></div>
                 </div>
               </div>
               <div class="ii-field">
@@ -12095,7 +12238,7 @@ ${HOST_FOLLOW_CSS}`;
                   <div class="ii-model-picker">
                     <input id="ii-transcription-model" name="transcriptionModel" type="hidden" value="${escapeHTML(config.transcriptionModel)}">
                     <button class="ii-model-trigger" type="button" data-action="toggle-model-menu" aria-haspopup="listbox" aria-expanded="false"><span>${escapeHTML(config.transcriptionModel || "请先获取转写模型")}</span>${icon("chevron", 17)}</button>
-                    <div class="ii-model-menu" role="listbox" hidden>${transcriptionModelOptions || '<div class="ii-model-empty">点击右侧按钮获取转写模型。</div>'}<button class="ii-model-option" type="button" data-action="enter-transcription-model">手动填写模型 ID…</button></div>
+                    <div class="ii-model-menu" role="listbox" hidden></div>
                   </div>
                   <button class="ii-button" type="button" data-action="refresh-transcription-models">获取模型</button>
                 </div>
@@ -12173,33 +12316,42 @@ ${HOST_FOLLOW_CSS}`;
       if (range === "30d") return now - 30 * 24 * 60 * 60 * 1e3;
       return 0;
     }
-    function filteredHistory() {
+    let historyFilterRevision = 0;
+    async function filteredHistory(revision) {
       const query = state.historyQuery.trim().toLowerCase();
       const rangeStart = historyRangeStart(state.historyRangeFilter);
-      return state.history.filter((record) => {
+      const mode = state.historyModeFilter;
+      const matches = (value) => String(value || "").toLowerCase().includes(query);
+      const records = [];
+      let deadline = performance.now() + 6;
+      for (const record of state.history) {
+        if (query && performance.now() >= deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          if (historyFilterRevision !== revision) return null;
+          deadline = performance.now() + 6;
+        }
+        if (rangeStart && Number(record.updatedAt || record.createdAt || 0) < rangeStart) continue;
+        if (mode && historyRecordMode(record) !== mode) continue;
         const analysisImages = record.analysis?.images || [];
-        if (rangeStart && Number(record.updatedAt || record.createdAt || 0) < rangeStart) return false;
-        if (state.historyModeFilter && historyRecordMode(record) !== state.historyModeFilter) return false;
-        if (!query) return true;
-        return [
+        if (!query || [
+          record.page?.title,
+          record.page?.host,
           record.analysis?.batch_title_zh,
           record.analysis?.batch_overview_zh,
-          ...analysisImages.flatMap((image) => [
-            image.title_zh,
-            image.overview_zh,
-            image.image_type_zh,
-            ...normalizeContextInsights(image).flatMap((item) => [item.label_zh, item.value_zh]),
-            image.source_assessment_zh,
-            image.people_assessment_zh,
-            image.subtitle_insight?.summary_zh,
-            ...image.subtitle_insight?.key_points_zh || []
-          ]),
-          record.subtitle?.transcript,
-          ...(record.subtitle?.cues || []).map((cue) => cue.translationZh),
-          record.page?.title,
-          record.page?.host
-        ].some((value) => String(value || "").toLowerCase().includes(query));
-      });
+          record.subtitle?.transcript
+        ].some(matches) || analysisImages.some((image) => [
+          image.title_zh,
+          image.overview_zh,
+          image.image_type_zh,
+          image.source_assessment_zh,
+          image.people_assessment_zh,
+          image.subtitle_insight?.summary_zh,
+          ...image.subtitle_insight?.key_points_zh || []
+        ].some(matches) || normalizeContextInsights(image).some((item) => matches(item.label_zh) || matches(item.value_zh))) || record.subtitle?.cues?.some((cue) => matches(cue.translationZh))) {
+          records.push(record);
+        }
+      }
+      return records;
     }
     function activeHistoryTasks() {
       const seen = /* @__PURE__ */ new Set();
@@ -12260,10 +12412,11 @@ ${HOST_FOLLOW_CSS}`;
       if (detail) detail.textContent = task.progress;
       if (progress) progress.style.width = `${task.percent}%`;
     }
+    const HISTORY_PAGE_SIZE = 24;
+    let historyListView = null;
+    let historyListObserver = null;
+    let historyFilterFrame = 0;
     function renderHistory() {
-      const activeTasks = activeHistoryTasks();
-      const activeTaskIds = new Set(activeTasks.map((conversation) => conversation.id));
-      const records = filteredHistory().filter((record) => !activeTaskIds.has(record.id));
       return `
       <div class="ii-history">
         <p class="ii-history-note">仅保存在当前浏览器。原图不入库；历史详情会从源图地址恢复无损预览，地址失效时才回退到压缩缩略图。</p>
@@ -12284,56 +12437,121 @@ ${HOST_FOLLOW_CSS}`;
           </select>
           <button class="ii-button danger" type="button" data-action="clear-history" ${state.history.length ? "" : "disabled"}>${icon("trash", 15)}清空全部</button>
         </div>
-        <div class="ii-history-list">
-          ${activeTasks.map(renderHistoryTask).join("")}
-          ${state.historyLoading && !activeTasks.length ? '<div class="ii-empty"><div class="ii-empty-card"><div class="ii-loader-ring"></div><p>正在读取本地会话…</p></div></div>' : ""}
-          ${!state.historyLoading && !records.length && !activeTasks.length ? '<div class="ii-empty"><div class="ii-empty-card"><div class="ii-empty-icon">' + icon("history", 27) + `</div><h2>${state.history.length ? "没有匹配结果" : "还没有会话"}</h2><p>${state.history.length ? "请调整搜索词或筛选条件。" : "解析任务开始后会先以骨架卡出现在这里。"}</p></div></div>` : ""}
-          ${records.map((record) => {
-        const firstImage = record.images?.[0] || record.image;
-        const sourceCount = record.sourceCount || record.composition?.sourceCount || firstImage?.composition?.sourceCount || record.images?.length || 1;
-        const composition = historyRecordComposition(record);
-        const interrupted = record.taskState === "interrupted";
-        const subtitleOnly = record.videoPhase === "subtitles" && !record.analysis && Boolean(record.subtitle?.cues?.length);
-        const title = record.analysis?.images?.[0]?.title_zh || record.analysis?.batch_title_zh || (subtitleOnly ? interrupted ? "未完成的视频字幕" : "视频双语字幕" : interrupted ? "未完成的图片解析" : "图片解析");
-        const overview = record.analysis?.images?.[0]?.overview_zh || record.analysis?.batch_overview_zh || (subtitleOnly ? record.progress : "") || record.error || "";
-        const thumbnail = firstImage?.thumbnail || firstImage?.videoPoster || normalizeOriginalImageUrl(firstImage?.sourceHint || "");
-        return `
-            <article class="ii-history-item">
-              <button class="ii-history-thumb-wrap" type="button" data-action="open-history" data-id="${escapeHTML(record.id)}" aria-label="打开解析：${escapeHTML(title)}">
-                ${thumbnail ? `<img class="ii-history-thumb" src="${escapeHTML(thumbnail)}" alt="">` : `<span class="ii-history-thumb-placeholder">${icon("image", 24)}</span>`}
-                ${interrupted ? `<span class="ii-history-thumb-count">${subtitleOnly ? "字幕可续" : "已中断"}</span>` : subtitleOnly ? `<span class="ii-history-thumb-count">字幕 · ${record.subtitle.cues.length} 条</span>` : composition?.kind === "gif-keyframes" ? `<span class="ii-history-thumb-count">GIF · ${composition.frameCount} 帧</span>` : composition?.kind === "video-keyframes" ? `<span class="ii-history-thumb-count">视频 · ${composition.frameCount} 帧</span>` : sourceCount > 1 ? `<span class="ii-history-thumb-count">${sourceCount} 张</span>` : ""}
-              </button>
-              <button class="ii-history-delete" type="button" data-action="delete-history" data-id="${escapeHTML(record.id)}" aria-label="删除会话" title="删除会话">${icon("trash", 15)}</button>
-              <div class="ii-history-copy">
-                <h3>${escapeHTML(title)}</h3>
-                <p>${escapeHTML(overview)}</p>
-                <div class="ii-history-meta">
-                  <span>${escapeHTML(record.analysis?.images?.[0]?.image_type_zh || (subtitleOnly ? "视频字幕" : "图片"))}</span>
-                  <span>${escapeHTML(record.page?.host || "")}</span>
-                  <span>${escapeHTML(dateLabel(record.updatedAt))}</span>
-                  <span>${escapeHTML(record.model || "")}</span>
-                </div>
-              </div>
-            </article>`;
-      }).join("")}
-        </div>
+        <div class="ii-history-list"></div>
       </div>`;
+    }
+    function renderHistoryRecord(record) {
+      const firstImage = record.images?.[0] || record.image;
+      const sourceCount = record.sourceCount || record.composition?.sourceCount || firstImage?.composition?.sourceCount || record.images?.length || 1;
+      const composition = historyRecordComposition(record);
+      const interrupted = record.taskState === "interrupted";
+      const subtitleOnly = record.videoPhase === "subtitles" && !record.analysis && Boolean(record.subtitle?.cues?.length);
+      const title = record.analysis?.images?.[0]?.title_zh || record.analysis?.batch_title_zh || (subtitleOnly ? interrupted ? "未完成的视频字幕" : "视频双语字幕" : interrupted ? "未完成的图片解析" : "图片解析");
+      const overview = record.analysis?.images?.[0]?.overview_zh || record.analysis?.batch_overview_zh || (subtitleOnly ? record.progress : "") || record.error || "";
+      const thumbnail = firstImage?.thumbnail || firstImage?.videoPoster || normalizeOriginalImageUrl(firstImage?.sourceHint || "");
+      return `
+    <article class="ii-history-item">
+      <button class="ii-history-thumb-wrap" type="button" data-action="open-history" data-id="${escapeHTML(record.id)}" aria-label="打开解析：${escapeHTML(title)}">
+        ${thumbnail ? `<img class="ii-history-thumb" loading="lazy" decoding="async" src="${escapeHTML(thumbnail)}" alt="">` : `<span class="ii-history-thumb-placeholder">${icon("image", 24)}</span>`}
+        ${interrupted ? `<span class="ii-history-thumb-count">${subtitleOnly ? "字幕可续" : "已中断"}</span>` : subtitleOnly ? `<span class="ii-history-thumb-count">字幕 · ${record.subtitle.cues.length} 条</span>` : composition?.kind === "gif-keyframes" ? `<span class="ii-history-thumb-count">GIF · ${composition.frameCount} 帧</span>` : composition?.kind === "video-keyframes" ? `<span class="ii-history-thumb-count">视频 · ${composition.frameCount} 帧</span>` : sourceCount > 1 ? `<span class="ii-history-thumb-count">${sourceCount} 张</span>` : ""}
+      </button>
+      <button class="ii-history-delete" type="button" data-action="delete-history" data-id="${escapeHTML(record.id)}" aria-label="删除会话" title="删除会话">${icon("trash", 15)}</button>
+      <div class="ii-history-copy">
+        <h3>${escapeHTML(title)}</h3>
+        <p>${escapeHTML(overview)}</p>
+        <div class="ii-history-meta">
+          <span>${escapeHTML(record.analysis?.images?.[0]?.image_type_zh || (subtitleOnly ? "视频字幕" : "图片"))}</span>
+          <span>${escapeHTML(record.page?.host || "")}</span>
+          <span>${escapeHTML(dateLabel(record.updatedAt))}</span>
+          <span>${escapeHTML(record.model || "")}</span>
+        </div>
+      </div>
+    </article>`;
+    }
+    function appendHistoryPage(focusNew = false) {
+      const view = historyListView;
+      const more = view?.list.querySelector(".ii-history-more");
+      if (!view || !more || !view.list.isConnected) return;
+      const last = more.previousElementSibling;
+      const next = Math.min(view.count + HISTORY_PAGE_SIZE, view.records.length);
+      more.insertAdjacentHTML("beforebegin", view.records.slice(view.count, next).map(renderHistoryRecord).join(""));
+      view.count = next;
+      if (focusNew) last?.nextElementSibling?.querySelector("button")?.focus({ preventScroll: true });
+      if (next === view.records.length) {
+        historyListObserver?.unobserve(more);
+        if (appRoot.activeElement === more) more.previousElementSibling?.querySelector("button")?.focus({ preventScroll: true });
+        more.remove();
+      }
+    }
+    async function renderHistoryList(resetPage = false) {
+      if (!state.open || state.tab !== "history") return;
+      const list = appRoot?.querySelector(".ii-history-list");
+      if (!list) return;
+      const revision = ++historyFilterRevision;
+      const matches = await filteredHistory(revision);
+      if (!matches || historyFilterRevision !== revision || !list.isConnected) return;
+      const activeTasks = activeHistoryTasks();
+      const activeTaskIds = new Set(activeTasks.map((conversation) => conversation.id));
+      const records = matches.filter((record) => !activeTaskIds.has(record.id));
+      const previousCount = !resetPage && historyListView?.list === list ? historyListView.count : 0;
+      const count = Math.min(records.length, Math.max(HISTORY_PAGE_SIZE, previousCount));
+      const clear = appRoot.querySelector('[data-action="clear-history"]');
+      if (clear) clear.disabled = !state.history.length || state.historyLoading;
+      const tasksHtml = activeTasks.map(renderHistoryTask).join("");
+      if (!resetPage && records.length && historyListView?.list === list && records.length === historyListView.records.length && records.every((record, i) => record === historyListView.records[i])) {
+        if (tasksHtml !== historyListView.tasksHtml) {
+          list.querySelector(".ii-history-tasks").innerHTML = tasksHtml;
+          historyListView.tasksHtml = tasksHtml;
+        }
+        return;
+      }
+      historyListObserver?.disconnect();
+      historyListView = { list, records, count, tasksHtml };
+      list.innerHTML = `<div class="ii-history-tasks">${tasksHtml}</div>` + (records.length ? records.slice(0, count).map(renderHistoryRecord).join("") : state.historyLoading ? '<div class="ii-empty"><div class="ii-empty-card"><div class="ii-loader-ring"></div><p>正在读取本地会话…</p></div></div>' : activeTasks.length ? "" : `<div class="ii-empty"><div class="ii-empty-card"><div class="ii-empty-icon">${icon("history", 27)}</div><h2>${state.history.length ? "没有匹配结果" : "还没有会话"}</h2><p>${state.history.length ? "请调整搜索词或筛选条件。" : "解析任务开始后会先以骨架卡出现在这里。"}</p></div></div>`) + (count < records.length ? '<button class="ii-button ii-history-more" type="button" data-action="show-more-history">显示更多会话</button>' : "");
+      const more = list.querySelector(".ii-history-more");
+      if (more && typeof IntersectionObserver === "function") {
+        historyListObserver ??= new IntersectionObserver((entries) => {
+          if (entries.some((entry) => entry.isIntersecting && entry.target.isConnected)) appendHistoryPage();
+        }, { rootMargin: "240px" });
+        historyListObserver.observe(more);
+      }
+    }
+    function leaveHistoryView() {
+      historyFilterRevision += 1;
+      historyListObserver?.disconnect();
+      historyListView = null;
+      cancelAnimationFrame(historyFilterFrame);
+      historyFilterFrame = 0;
+    }
+    let renderedAppTab = "";
+    function syncAppTabs() {
+      const tabs = appMount?.querySelector(".ii-tabs");
+      if (!tabs) return;
+      tabs.hidden = state.tab === "settings";
+      const analysis = tabs.querySelector('[data-tab="analysis"]');
+      const history = tabs.querySelector('[data-tab="history"]');
+      analysis.disabled = !state.current;
+      analysis.setAttribute("aria-selected", String(state.tab === "analysis"));
+      history.setAttribute("aria-selected", String(state.tab === "history"));
     }
     function renderApp() {
       if (!appMount) return;
-      hideTouchRecognitionMenu();
-      syncMobileAppViewport();
-      annotatedImageResizeDrag = null;
-      renderBackgroundTask();
-      const firstOpen = state.open && !appMount.querySelector(".ii-overlay");
-      state.connectorObserver?.disconnect?.();
-      state.connectorObserver = null;
-      hideHoverButton();
-      stopVideoPlayers();
-      const hostedConversationId = state.open && state.tab === "analysis" ? state.current?.id || "" : "";
-      restoreHostedVideoPlayers(hostedConversationId);
+      if (!state.open && !renderedAppTab) {
+        renderBackgroundTask();
+        return;
+      }
+      const firstOpen = state.open && !renderedAppTab;
+      if (renderedAppTab === "history" && (!state.open || state.tab !== "history")) leaveHistoryView();
+      if (renderedAppTab === "analysis") {
+        annotatedImageResizeDrag = null;
+        regionTooltip = null;
+        stopConnectorLayout();
+        stopVideoPlayers();
+        restoreHostedVideoPlayers(state.open && state.tab === "analysis" ? state.current?.id || "" : "");
+      }
       if (!state.open) {
-        appMount.innerHTML = "";
+        appMount.replaceChildren();
+        renderedAppTab = "";
         if (previousPageOverflow !== null) {
           document.documentElement.style.overflow = previousPageOverflow;
           if (previousPageScrollbarGutter !== null) {
@@ -12342,9 +12560,14 @@ ${HOST_FOLLOW_CSS}`;
           previousPageOverflow = null;
           previousPageScrollbarGutter = null;
         }
+        renderBackgroundTask();
         return;
       }
-      if (previousPageOverflow === null) {
+      if (firstOpen) {
+        hideTouchRecognitionMenu();
+        syncMobileAppViewport();
+        hideHoverButton();
+        renderBackgroundTask();
         const pageRoot = document.documentElement;
         previousPageOverflow = pageRoot.style.overflow;
         if (innerWidth > pageRoot.clientWidth && !getComputedStyle(pageRoot).scrollbarGutter.includes("stable")) {
@@ -12352,31 +12575,47 @@ ${HOST_FOLLOW_CSS}`;
           pageRoot.style.scrollbarGutter = "stable";
         }
         pageRoot.style.overflow = "hidden";
+        appMount.innerHTML = `
+        <div class="ii-overlay" data-action="backdrop">
+          <section class="ii-shell" role="dialog" aria-modal="true">
+            <header class="ii-header">
+              <div class="ii-brand"><span class="ii-brand-mark">${icon("scan", 17)}</span><span><strong>${APP_NAME}</strong><small>Image Insight</small></span></div>
+              ${renderTabs()}
+              <span class="ii-header-spacer"></span>
+              <div class="ii-analysis-actions" role="group" aria-label="识别结果操作"></div>
+              <button class="ii-close" type="button" data-action="close" aria-label="关闭" title="关闭浮窗；进行中的任务会在后台继续">${icon("close", 20)}</button>
+            </header>
+            <main class="ii-main"></main>
+          </section>
+          <div class="ii-toast-slot" aria-live="polite"></div>
+        </div>`;
       }
       const isSettings = state.tab === "settings";
-      const isAnalysisTab = !isSettings && state.tab === "analysis";
+      const isAnalysisTab = state.tab === "analysis";
       const canChat = isAnalysisTab && Boolean(state.current?.analysis);
       const headerActions = canChat ? renderAnalysisHeaderActions(state.current) : isAnalysisTab ? renderSourcePostLink(state.current) : "";
-      const content = isSettings ? renderSettings() : state.tab === "history" ? renderHistory() : renderAnalysis();
-      appMount.innerHTML = `
-      <div class="ii-overlay" data-action="backdrop">
-        <section class="ii-shell ${isSettings ? "ii-settings-shell" : ""}${headerActions ? " has-analysis-actions" : ""}" role="dialog" aria-modal="true" aria-label="${isSettings ? `${APP_NAME}设置` : APP_NAME}">
-          <header class="ii-header">
-            <div class="ii-brand"><span class="ii-brand-mark">${icon("scan", 17)}</span><span><strong>${APP_NAME}</strong><small>Image Insight</small></span></div>
-            ${isSettings ? "" : renderTabs()}
-            <span class="ii-header-spacer"></span>
-            <div class="ii-analysis-actions" role="group" aria-label="识别结果操作">${headerActions}</div>
-            <button class="ii-close" type="button" data-action="close" aria-label="关闭" title="关闭浮窗；进行中的任务会在后台继续">${icon("close", 20)}</button>
-          </header>
-          <main class="ii-main">${content}</main>
-        </section>
-        <div class="ii-toast-slot" aria-live="polite"></div>
-      </div>`;
-      if (state.tab === "analysis") {
+      const shell = appMount.querySelector(".ii-shell");
+      shell.classList.toggle("ii-settings-shell", isSettings);
+      shell.classList.toggle("has-analysis-actions", Boolean(headerActions));
+      shell.setAttribute("aria-label", isSettings ? `${APP_NAME}设置` : APP_NAME);
+      syncAppTabs();
+      shell.querySelector(".ii-analysis-actions").innerHTML = headerActions;
+      const main = shell.querySelector(".ii-main");
+      if (state.tab !== "history" || renderedAppTab !== "history") {
+        main.innerHTML = isSettings ? renderSettings() : isAnalysisTab ? renderAnalysis() : renderHistory();
+      }
+      renderedAppTab = state.tab;
+      if (isAnalysisTab) {
+        pendingConversationRenders.delete(state.current?.id);
         setupConnectors();
         setupVideoPlayers();
+      } else if (state.tab === "history") renderHistoryList();
+      if (firstOpen) {
+        const close = shell.querySelector(".ii-close");
+        requestAnimationFrame(() => {
+          if (close.isConnected && !appRoot.activeElement) close.focus({ preventScroll: true });
+        });
       }
-      if (firstOpen) requestAnimationFrame(() => appRoot.querySelector(".ii-close")?.focus());
     }
     function syncMobileAppViewport() {
       if (!appHost) return;
@@ -12389,23 +12628,98 @@ ${HOST_FOLLOW_CSS}`;
         appHost.style.removeProperty("--ii-mobile-viewport-top");
       }
     }
-    function setupConnectors() {
-      state.connectorObserver?.disconnect?.();
-      const stages = [...appRoot?.querySelectorAll(".ii-annotated-stage") || []];
-      if (!stages.length) return;
-      const draw = () => requestAnimationFrame(() => stages.forEach((stage) => {
-        if (!stage.classList.contains("is-streaming")) balanceRenderedRegionColumns(stage);
-        sizeAnnotatedImage(stage);
-        drawConnectors(stage);
-      }));
-      draw();
-      if ("ResizeObserver" in globalThis) {
-        state.connectorObserver = new ResizeObserver(draw);
-        for (const stage of stages) {
-          state.connectorObserver.observe(stage);
-          const image = stage.querySelector(".ii-preview-image");
-          if (image) state.connectorObserver.observe(image);
+    const observedConnectorStages = /* @__PURE__ */ new Map();
+    const visibleConnectorStages = /* @__PURE__ */ new Set();
+    const pendingConnectorStages = /* @__PURE__ */ new Set();
+    let connectorVisibilityObserver = null;
+    let connectorLayoutFrame = 0;
+    function scheduleConnectorLayout(stage) {
+      if (!visibleConnectorStages.has(stage)) return;
+      pendingConnectorStages.add(stage);
+      if (connectorLayoutFrame) return;
+      connectorLayoutFrame = requestAnimationFrame(() => {
+        connectorLayoutFrame = 0;
+        for (const stage2 of pendingConnectorStages) {
+          if (!stage2.isConnected || !visibleConnectorStages.has(stage2)) continue;
+          sizeAnnotatedImage(stage2);
+          if (!matchMedia("(max-width: 760px)").matches && !stage2.classList.contains("is-streaming")) {
+            balanceRenderedRegionColumns(stage2);
+          }
+          drawConnectors(stage2);
         }
+        pendingConnectorStages.clear();
+      });
+    }
+    function stopConnectorLayout() {
+      cancelAnimationFrame(connectorLayoutFrame);
+      connectorLayoutFrame = 0;
+      pendingConnectorStages.clear();
+      visibleConnectorStages.clear();
+      observedConnectorStages.clear();
+      connectorVisibilityObserver?.disconnect();
+      connectorVisibilityObserver = null;
+      state.connectorObserver?.disconnect();
+      state.connectorObserver = null;
+    }
+    function setConnectorStageVisible(stage, visible) {
+      if (visible === visibleConnectorStages.has(stage)) return;
+      const image = observedConnectorStages.get(stage);
+      if (!visible) {
+        visibleConnectorStages.delete(stage);
+        pendingConnectorStages.delete(stage);
+        state.connectorObserver?.unobserve(stage);
+        if (image) state.connectorObserver?.unobserve(image);
+        clearConnectors(stage.querySelector(".ii-links"));
+        return;
+      }
+      visibleConnectorStages.add(stage);
+      state.connectorObserver?.observe(stage);
+      if (image) state.connectorObserver?.observe(image);
+      scheduleConnectorLayout(stage);
+    }
+    function setupConnectors() {
+      if (appMount?.querySelector(".ii-overlay.is-covered")) return;
+      const log = appRoot?.querySelector(".ii-chat-log");
+      const stages = new Set(appRoot?.querySelectorAll(".ii-annotated-stage") || []);
+      if (log && stages.size && typeof IntersectionObserver === "function") {
+        connectorVisibilityObserver ??= new IntersectionObserver((entries) => {
+          for (const { target, isIntersecting } of entries) {
+            if (observedConnectorStages.has(target)) setConnectorStageVisible(target, isIntersecting);
+          }
+        }, { root: log, rootMargin: "320px 0px" });
+      }
+      if (stages.size && typeof ResizeObserver === "function") {
+        state.connectorObserver ??= new ResizeObserver((entries) => {
+          for (const { target } of entries) {
+            const stage = target.closest(".ii-annotated-stage");
+            if (stage && observedConnectorStages.has(stage)) scheduleConnectorLayout(stage);
+          }
+        });
+      }
+      for (const stage of observedConnectorStages.keys()) {
+        if (stages.has(stage)) continue;
+        setConnectorStageVisible(stage, false);
+        connectorVisibilityObserver?.unobserve(stage);
+        observedConnectorStages.delete(stage);
+      }
+      for (const stage of stages) {
+        const image = stage.querySelector(".ii-preview-image");
+        const known = observedConnectorStages.has(stage);
+        const prior = observedConnectorStages.get(stage);
+        if (prior !== image) {
+          if (visibleConnectorStages.has(stage)) {
+            if (prior) state.connectorObserver?.unobserve(prior);
+            if (image) state.connectorObserver?.observe(image);
+          }
+          observedConnectorStages.set(stage, image);
+        }
+        if (!known) {
+          if (!connectorVisibilityObserver || stage.dataset.imageIndex === "0") {
+            setConnectorStageVisible(stage, true);
+          }
+          connectorVisibilityObserver?.observe(stage);
+        }
+        scheduleConnectorLayout(stage);
       }
     }
     function sizeAnnotatedImage(stage) {
@@ -12496,37 +12810,37 @@ ${HOST_FOLLOW_CSS}`;
           defaultWidth: originalWidth
         });
       }
-      requestAnimationFrame(() => {
-        if (!stage.isConnected) return;
-        if (!stage.classList.contains("is-streaming")) balanceRenderedRegionColumns(stage);
-        drawConnectors(stage);
-      });
+      if (persist) scheduleConnectorLayout(stage);
     }
     function resetAnnotatedImageWidth(stage) {
       if (!stage) return;
       state.annotatedImageSizes.delete(annotatedImageSizeKey(stage));
       stage.querySelector(".ii-stage-grid")?.style.removeProperty("grid-template-columns");
-      sizeAnnotatedImage(stage);
-      requestAnimationFrame(() => {
-        if (!stage.isConnected) return;
-        if (!stage.classList.contains("is-streaming")) balanceRenderedRegionColumns(stage);
-        drawConnectors(stage);
-      });
+      scheduleConnectorLayout(stage);
+    }
+    const connectorNodes = /* @__PURE__ */ new WeakMap();
+    function clearConnectors(svg) {
+      if (!svg) return;
+      connectorNodes.delete(svg);
+      if (svg.firstChild) svg.replaceChildren();
+    }
+    function setSvgAttribute(node, name, value) {
+      if (node.getAttribute(name) !== value) node.setAttribute(name, value);
     }
     function drawConnectors(stage) {
       const svg = stage.querySelector(".ii-links");
       const image = stage.querySelector(".ii-preview-image");
       if (!svg || !image || matchMedia("(max-width: 760px)").matches || !image.clientWidth) {
-        if (svg) svg.replaceChildren();
+        clearConnectors(svg);
         return;
       }
       const stageRect = stage.getBoundingClientRect();
-      const imageRect = image.getBoundingClientRect();
-      svg.setAttribute("viewBox", `0 0 ${stageRect.width} ${stageRect.height}`);
-      svg.replaceChildren();
-      const cards = [...stage.querySelectorAll(".ii-region-column .ii-region-card")];
+      const markers = new Map(Array.from(stage.querySelectorAll(".ii-marker"), (marker) => [marker.dataset.index, marker]));
+      const cards = stage.querySelectorAll(".ii-region-column .ii-region-card");
+      const geometry = [];
       for (const card of cards) {
-        const marker = [...stage.querySelectorAll(".ii-marker")].find((item) => item.dataset.regionId === card.dataset.regionId);
+        const index = card.dataset.index || "0";
+        const marker = markers.get(index);
         if (!marker) continue;
         const markerRect = marker.getBoundingClientRect();
         const cardRect = card.getBoundingClientRect();
@@ -12536,41 +12850,55 @@ ${HOST_FOLLOW_CSS}`;
         const endX = (isLeft ? cardRect.right : cardRect.left) - stageRect.left;
         const endY = cardRect.top + cardRect.height / 2 - stageRect.top;
         const bend = Math.max(18, Math.abs(endX - startX) * 0.42);
-        const pathData = `M ${startX} ${startY} C ${startX + (isLeft ? -bend : bend)} ${startY}, ${endX + (isLeft ? bend : -bend)} ${endY}, ${endX} ${endY}`;
-        const hitPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
-        hitPath.setAttribute("d", pathData);
-        hitPath.setAttribute("fill", "none");
-        hitPath.setAttribute("stroke", "transparent");
-        hitPath.setAttribute("stroke-width", "14");
-        hitPath.setAttribute("class", "ii-link-hit");
-        hitPath.setAttribute("data-action", "focus-region");
-        hitPath.setAttribute("data-image-index", card.dataset.imageIndex || "0");
-        hitPath.setAttribute("data-index", card.dataset.index || "0");
-        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-        path.setAttribute("d", pathData);
-        path.setAttribute("fill", "none");
-        path.setAttribute("stroke", "#858c98");
-        path.setAttribute("stroke-width", ".85");
-        path.setAttribute("stroke-opacity", ".34");
-        path.setAttribute("class", "ii-link-line");
-        path.setAttribute("data-image-index", card.dataset.imageIndex || "0");
-        path.setAttribute("data-index", card.dataset.index || "0");
-        const endpoint = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-        endpoint.setAttribute("cx", String(endX));
-        endpoint.setAttribute("cy", String(endY));
-        endpoint.setAttribute("r", "1.75");
-        endpoint.setAttribute("fill", "#858c98");
-        endpoint.setAttribute("fill-opacity", ".46");
-        endpoint.setAttribute("class", "ii-link-line");
-        endpoint.setAttribute("data-image-index", card.dataset.imageIndex || "0");
-        endpoint.setAttribute("data-index", card.dataset.index || "0");
-        if (card.classList.contains("is-active") || marker.classList.contains("is-active")) {
-          path.classList.add("is-active");
-          endpoint.classList.add("is-active");
-        }
-        svg.append(hitPath, path, endpoint);
+        geometry.push({
+          index,
+          pathData: `M ${startX} ${startY} C ${startX + (isLeft ? -bend : bend)} ${startY}, ${endX + (isLeft ? bend : -bend)} ${endY}, ${endX} ${endY}`,
+          endX: String(endX),
+          endY: String(endY),
+          active: card.classList.contains("is-active") || marker.classList.contains("is-active")
+        });
       }
-      void imageRect;
+      const nodes = connectorNodes.get(svg) || /* @__PURE__ */ new Map();
+      const unused = new Set(nodes.keys());
+      const fragment = document.createDocumentFragment();
+      const svgNamespace = "http://www.w3.org/2000/svg";
+      for (const line of geometry) {
+        let node = nodes.get(line.index);
+        if (!node) {
+          const hit = document.createElementNS(svgNamespace, "path");
+          const path = document.createElementNS(svgNamespace, "path");
+          const end = document.createElementNS(svgNamespace, "circle");
+          hit.setAttribute("class", "ii-link-hit");
+          hit.setAttribute("data-action", "focus-region");
+          path.setAttribute("class", "ii-link-line");
+          end.setAttribute("class", "ii-link-line");
+          end.setAttribute("r", "1.75");
+          for (const element of [hit, path, end]) {
+            element.setAttribute("data-image-index", stage.dataset.imageIndex || "0");
+            element.setAttribute("data-index", line.index);
+          }
+          fragment.append(hit, path, end);
+          node = { hit, path, end };
+          nodes.set(line.index, node);
+        }
+        unused.delete(line.index);
+        setSvgAttribute(node.hit, "d", line.pathData);
+        setSvgAttribute(node.path, "d", line.pathData);
+        setSvgAttribute(node.end, "cx", line.endX);
+        setSvgAttribute(node.end, "cy", line.endY);
+        node.path.classList.toggle("is-active", line.active);
+        node.end.classList.toggle("is-active", line.active);
+      }
+      for (const index of unused) {
+        const node = nodes.get(index);
+        node.hit.remove();
+        node.path.remove();
+        node.end.remove();
+        nodes.delete(index);
+      }
+      connectorNodes.set(svg, nodes);
+      setSvgAttribute(svg, "viewBox", `0 0 ${stageRect.width} ${stageRect.height}`);
+      if (fragment.firstChild) svg.append(fragment);
     }
     function showToast(message, isError = false) {
       clearTimeout(toastTimer);
@@ -12582,13 +12910,14 @@ ${HOST_FOLLOW_CSS}`;
       }, 3400);
     }
     function openApp(tab = "settings") {
+      if (tab === "settings" && state.open && state.tab === "settings") return;
       if (state.batchMode) exitBatchMode();
       if (!state.open || state.tab !== tab) resetChatInteraction(false);
       if (state.current) state.current.backgrounded = false;
       state.open = true;
       state.tab = tab;
+      if (tab === "history") void loadHistory();
       renderApp();
-      if (tab === "history") loadHistory();
       if (tab === "settings") {
         refreshModelsFromConfig();
         if (state.config.transcriptionApiKey) refreshTranscriptionModelsFromForm();
@@ -12624,7 +12953,9 @@ ${HOST_FOLLOW_CSS}`;
       if (options) options.innerHTML = renderFontOptionButtons(kind, selectedValue, query);
     }
     function updateAllFontPickerMenus() {
-      appRoot.querySelectorAll("[data-font-picker]").forEach(updateFontPickerMenu);
+      for (const menu of appRoot.querySelectorAll(".ii-font-menu:not([hidden])")) {
+        updateFontPickerMenu(menu.closest("[data-font-picker]"));
+      }
     }
     async function requestLocalFonts() {
       const queryLocalFonts = getLocalFontQuery();
@@ -12658,6 +12989,9 @@ ${HOST_FOLLOW_CSS}`;
       menu.hidden = !shouldOpen;
       button.setAttribute("aria-expanded", String(shouldOpen));
       if (!shouldOpen) return;
+      const selected = ensureCurrentFontOption(picker.querySelector('input[type="hidden"]').value);
+      button.querySelector("span").textContent = fontOptionLabel(selected);
+      updateFontPickerMenu(picker);
       requestLocalFonts();
       requestAnimationFrame(() => menu.querySelector('[data-input="font-search"]')?.focus());
     }
@@ -12678,6 +13012,37 @@ ${HOST_FOLLOW_CSS}`;
       trigger.setAttribute("aria-expanded", "false");
       trigger.focus();
     }
+    const MODEL_PAGE_SIZE = 60;
+    const modelMenuPages = /* @__PURE__ */ new WeakMap();
+    function appendModelOptions(menu, all = false) {
+      const page = modelMenuPages.get(menu);
+      const more = menu.querySelector(".ii-model-more");
+      if (!page || !more) return;
+      const next = Math.min(page.models.length, all ? page.models.length : page.count + MODEL_PAGE_SIZE);
+      more.insertAdjacentHTML("beforebegin", renderModelOptions(page.models.slice(page.count, next), page.selected, page.action));
+      page.count = next;
+      if (next === page.models.length) more.remove();
+    }
+    function updateModelMenu(menu) {
+      if (!menu) return;
+      if (menu.hidden) {
+        if (menu.firstChild) menu.replaceChildren();
+        modelMenuPages.delete(menu);
+        return;
+      }
+      const input = menu.parentElement.querySelector('input[type="hidden"]');
+      const selected = input?.value || "";
+      const transcription = input?.name === "transcriptionModel";
+      const models = unique([selected, ...transcription ? state.transcriptionModels : state.models]);
+      const action = transcription ? "select-transcription-model" : "select-model";
+      const count = Math.min(MODEL_PAGE_SIZE, models.length);
+      const options = renderModelOptions(models.slice(0, count), selected, action);
+      const empty = transcription ? "点击右侧按钮获取转写模型。" : "未获取到模型。";
+      const manual = transcription ? '<button class="ii-model-option" type="button" data-action="enter-transcription-model">手动填写模型 ID…</button>' : "";
+      const more = count < models.length ? '<button class="ii-model-option ii-model-more" type="button" data-action="show-more-models">显示更多模型</button>' : "";
+      menu.innerHTML = (options || `<div class="ii-model-empty">${empty}</div>`) + more + manual;
+      modelMenuPages.set(menu, { models, selected, action, count });
+    }
     function toggleModelMenu(button) {
       const picker = button.closest(".ii-model-picker");
       const menu = picker?.querySelector(".ii-model-menu");
@@ -12687,6 +13052,7 @@ ${HOST_FOLLOW_CSS}`;
       menu.hidden = !shouldOpen;
       button.setAttribute("aria-expanded", String(shouldOpen));
       if (shouldOpen) {
+        if (!menu.firstChild) updateModelMenu(menu);
         const selected = menu.querySelector('.ii-model-option[aria-selected="true"]') || menu.querySelector(".ii-model-option");
         selected?.focus();
       }
@@ -12727,6 +13093,7 @@ ${HOST_FOLLOW_CSS}`;
       input.value = model;
       picker.querySelector(".ii-model-trigger span").textContent = model;
       picker.querySelector(".ii-model-menu").hidden = true;
+      updateModelMenu(picker.querySelector(".ii-model-menu"));
       picker.querySelector(".ii-model-trigger").setAttribute("aria-expanded", "false");
     }
     function selectSettingsSection(button) {
@@ -12756,21 +13123,35 @@ ${HOST_FOLLOW_CSS}`;
       if (clearSelection) state.chatSelection = null;
       chatSelectionDrag = null;
     }
-    function rerenderAnalysisPreservingScroll({ focusComposer = false } = {}) {
-      const scrollTop = appRoot?.querySelector(".ii-chat-log")?.scrollTop || 0;
-      renderApp();
-      requestAnimationFrame(() => {
-        const log = appRoot?.querySelector(".ii-chat-log");
-        if (log) log.scrollTop = scrollTop;
-        if (focusComposer) appRoot?.querySelector(".ii-chat-popover textarea")?.focus({ preventScroll: true });
+    function syncAnalysisChat({ focusComposer = false } = {}) {
+      const analysis = appRoot?.querySelector(".ii-analysis");
+      if (!analysis) return;
+      const toggle = appRoot.querySelector('.ii-analysis-actions [data-action="toggle-chat-composer"]');
+      toggle?.setAttribute("aria-expanded", String(state.chatComposerOpen));
+      const composer = analysis.querySelector(".ii-chat-popover");
+      if (!state.chatComposerOpen) {
+        if (composer?.contains(appRoot.activeElement)) toggle?.focus({ preventScroll: true });
+        composer?.remove();
+      } else if (!composer) {
+        analysis.insertAdjacentHTML("beforeend", renderChatComposer());
+      } else {
+        const focusedTool = appRoot.activeElement?.dataset.tool;
+        composer.querySelector(".ii-chat-selection-tools").innerHTML = renderChatSelectionTools();
+        if (focusedTool && !focusComposer) {
+          composer.querySelector(`[data-tool="${CSS.escape(focusedTool)}"]`)?.focus({ preventScroll: true });
+        }
+      }
+      analysis.querySelectorAll("[data-chat-selection-layer]").forEach((layer) => {
+        layer.outerHTML = renderChatSelectionLayer(Number(layer.dataset.imageIndex));
       });
+      if (focusComposer) analysis.querySelector(".ii-chat-popover textarea")?.focus({ preventScroll: true });
     }
     function toggleChatComposer() {
       if (!state.current?.analysis || state.current.status === "chat-loading") return;
       state.chatComposerOpen = !state.chatComposerOpen;
       state.chatSelectionMode = false;
       chatSelectionDrag = null;
-      rerenderAnalysisPreservingScroll({ focusComposer: state.chatComposerOpen });
+      syncAnalysisChat({ focusComposer: state.chatComposerOpen });
     }
     function selectChatSelectionTool(tool) {
       if (!["point", "box", "ellipse", "brush", "arrow"].includes(tool)) return;
@@ -12778,13 +13159,13 @@ ${HOST_FOLLOW_CSS}`;
       state.chatSelectionTool = tool;
       state.chatSelectionMode = !isSameActiveTool;
       chatSelectionDrag = null;
-      rerenderAnalysisPreservingScroll();
+      syncAnalysisChat();
     }
     function clearChatSelection() {
       state.chatSelection = null;
       state.chatSelectionMode = false;
       chatSelectionDrag = null;
-      rerenderAnalysisPreservingScroll({ focusComposer: true });
+      syncAnalysisChat({ focusComposer: true });
     }
     function restoreChatSelection(messageIndex) {
       const message = state.current?.messages?.[messageIndex];
@@ -12795,7 +13176,7 @@ ${HOST_FOLLOW_CSS}`;
       state.chatComposerOpen = false;
       chatSelectionDrag = null;
       state.tab = "analysis";
-      renderApp();
+      syncAnalysisChat();
       focusAnalysisImage(selection.imageIndex);
     }
     function chatSelectionPointer(layer, event) {
@@ -12894,7 +13275,9 @@ ${HOST_FOLLOW_CSS}`;
         startWidth: imageRect.width,
         widthPerHeight: image.clientWidth / image.clientHeight,
         columnSlack: record?.columnSlack ?? Math.max(0, center.getBoundingClientRect().width - imageRect.width),
-        defaultWidth: record?.defaultWidth ?? imageRect.width
+        defaultWidth: record?.defaultWidth ?? imageRect.width,
+        frame: 0,
+        latestMove: null
       };
       image.closest(".ii-image-frame")?.classList.add("is-resizing");
       try {
@@ -12912,13 +13295,20 @@ ${HOST_FOLLOW_CSS}`;
       return true;
     }
     function handleAnnotatedImageResizePointerMove(event) {
-      if (!updateAnnotatedImageResizeDrag(event)) return;
+      const drag = annotatedImageResizeDrag;
+      if (!drag || drag.pointerId !== event.pointerId) return;
       event.preventDefault();
       event.stopPropagation();
+      drag.latestMove = event;
+      if (!drag.frame) drag.frame = requestAnimationFrame(() => {
+        drag.frame = 0;
+        if (annotatedImageResizeDrag === drag) updateAnnotatedImageResizeDrag(drag.latestMove);
+      });
     }
     function finishAnnotatedImageResize(event, update = false) {
       const drag = annotatedImageResizeDrag;
       if (!drag || drag.pointerId !== event.pointerId) return false;
+      cancelAnimationFrame(drag.frame);
       if (update) updateAnnotatedImageResizeDrag(event);
       drag.image.closest(".ii-image-frame")?.classList.remove("is-resizing");
       try {
@@ -13021,7 +13411,7 @@ ${HOST_FOLLOW_CSS}`;
       chatSelectionDrag = null;
       state.chatSelection = normalizeChatSelection(selection);
       state.chatSelectionMode = false;
-      rerenderAnalysisPreservingScroll({ focusComposer: true });
+      syncAnalysisChat({ focusComposer: true });
     }
     function handleChatSelectionPointerCancel(event) {
       const drag = chatSelectionDrag;
@@ -13050,15 +13440,21 @@ ${HOST_FOLLOW_CSS}`;
       if (action === "tab") {
         const tab = button.dataset.tab;
         if (tab === "analysis" && !state.current) return;
-        if (tab !== state.tab) resetChatInteraction(false);
+        if (tab === state.tab) return;
+        resetChatInteraction(false);
         state.tab = tab;
+        if (tab === "history") void loadHistory();
         renderApp();
-        if (tab === "history") loadHistory();
       }
       if (action === "cancel") cancelActiveRequest(true);
       if (action === "retry") retryAnalysis();
       if (action === "start-video-analysis") startVideoAnalysis();
       if (action === "toggle-model-menu") toggleModelMenu(button);
+      if (action === "show-more-models") {
+        const next = button.previousElementSibling;
+        appendModelOptions(button.closest(".ii-model-menu"));
+        next?.nextElementSibling?.focus();
+      }
       if (action === "select-model") selectModel(button);
       if (action === "select-transcription-model") selectModel(button, "transcriptionModel");
       if (action === "enter-transcription-model") enterTranscriptionModel(button);
@@ -13086,6 +13482,7 @@ ${HOST_FOLLOW_CSS}`;
       if (action === "focus-region") focusRegion(Number(button.dataset.imageIndex), Number(button.dataset.index));
       if (action === "open-analysis-task") openAnalysisTask(button.dataset.id);
       if (action === "open-history") openHistoryRecord(button.dataset.id);
+      if (action === "show-more-history") appendHistoryPage(true);
       if (action === "delete-history") removeHistoryRecord(button.dataset.id);
       if (action === "clear-history") removeAllHistory();
     }
@@ -13112,27 +13509,53 @@ ${HOST_FOLLOW_CSS}`;
       }
       if (event.target.dataset.input !== "history-search") return;
       state.historyQuery = event.target.value;
-      const cursor = event.target.selectionStart;
-      renderApp();
-      const next = appRoot.querySelector('[data-input="history-search"]');
-      next?.focus();
-      next?.setSelectionRange(cursor, cursor);
+      historyFilterRevision += 1;
+      if (historyFilterFrame) return;
+      historyFilterFrame = requestAnimationFrame(() => {
+        historyFilterFrame = 0;
+        renderHistoryList(true);
+      });
     }
     function handleAppChange(event) {
       const input = event.target.dataset.input;
       if (!["history-range-filter", "history-mode-filter"].includes(input)) return;
       if (input === "history-range-filter") state.historyRangeFilter = event.target.value;
       if (input === "history-mode-filter") state.historyModeFilter = event.target.value;
-      renderApp();
-      requestAnimationFrame(() => appRoot.querySelector(`[data-input="${input}"]`)?.focus());
+      renderHistoryList(true);
+    }
+    function handleAppScroll(event) {
+      const menu = event.target;
+      if (!menu.classList?.contains("ii-model-menu") || !menu.querySelector(".ii-model-more")) return;
+      if (menu.scrollHeight - menu.clientHeight - menu.scrollTop < 140) appendModelOptions(menu);
     }
     function handleAppFocusIn(event) {
+      showRegionTooltip(event.target.closest?.(".ii-marker"));
       const regionTarget = event.target.closest?.('[data-action="focus-region"]');
       if (!regionTarget) {
         clearRegionFocus(false);
         return;
       }
       activateRegion(Number(regionTarget.dataset.imageIndex), Number(regionTarget.dataset.index));
+    }
+    let regionTooltip = null;
+    function showRegionTooltip(marker) {
+      if (!marker || regionTooltip?.parentElement === marker || matchMedia("(max-width: 760px)").matches) return;
+      const imageIndex = Number(marker.dataset.imageIndex);
+      const stage = marker.closest(".ii-annotated-stage");
+      const conversation = state.current;
+      const image = conversation?.images?.[imageIndex] || (imageIndex === 0 ? conversation?.image : null);
+      const streaming = stage?.classList.contains("is-streaming");
+      const regions = streaming ? (conversation?.partialAnalysis?.images?.[imageIndex]?.regions || []).filter((region2) => region2.bbox) : conversation?.analysis?.images?.[imageIndex]?.regions || [];
+      const index = Number(marker.dataset.index);
+      const region = regionsForPreview(image, regions)[index];
+      if (!region) return;
+      regionTooltip?.remove();
+      marker.insertAdjacentHTML("beforeend", `
+      <span class="ii-marker-tooltip" role="tooltip">
+        <strong>${escapeHTML(region.label_zh || `区域 ${index + 1}`)}</strong>
+        ${renderRegionTextBlocks(region, true, false)}
+      </span>`);
+      regionTooltip = marker.lastElementChild;
     }
     function handlePreviewWheel(event) {
       if (!(event.ctrlKey || event.metaKey) || !state.previewGallery.length && !appRoot?.querySelector("[data-image-viewer]")) return;
@@ -13189,13 +13612,13 @@ ${HOST_FOLLOW_CSS}`;
           state.chatSelectionMode = false;
           clearChatSelectionDraft();
           chatSelectionDrag = null;
-          rerenderAnalysisPreservingScroll({ focusComposer: true });
+          syncAnalysisChat({ focusComposer: true });
           return;
         }
         if (state.chatComposerOpen) {
           event.preventDefault();
           state.chatComposerOpen = false;
-          rerenderAnalysisPreservingScroll();
+          syncAnalysisChat();
           return;
         }
         closeApp();
@@ -13213,7 +13636,10 @@ ${HOST_FOLLOW_CSS}`;
       }
       if (event.target?.classList?.contains("ii-model-option") && ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
         event.preventDefault();
-        const options = [...event.target.closest(".ii-model-menu").querySelectorAll(".ii-model-option")];
+        const menu = event.target.closest(".ii-model-menu");
+        if (event.key === "End" || event.key === "ArrowUp" && event.target === menu.firstElementChild) appendModelOptions(menu, true);
+        if (event.key === "ArrowDown" && event.target.nextElementSibling?.classList.contains("ii-model-more")) appendModelOptions(menu);
+        const options = [...menu.querySelectorAll(".ii-model-option")];
         const currentIndex = options.indexOf(event.target);
         let nextIndex = currentIndex;
         if (event.key === "ArrowDown") nextIndex = (currentIndex + 1) % options.length;
@@ -13449,7 +13875,7 @@ ${state.config.transcriptionApiKey}`;
       const trigger = picker?.querySelector(".ii-model-trigger span");
       const menu = picker?.querySelector(".ii-model-menu");
       if (trigger) trigger.textContent = selected || "请先获取转写模型";
-      if (menu) menu.innerHTML = `${renderModelOptions(unique([selected, ...state.transcriptionModels]), selected, "select-transcription-model") || '<div class="ii-model-empty">未获取到转写模型。</div>'}<button class="ii-model-option" type="button" data-action="enter-transcription-model">手动填写模型 ID…</button>`;
+      updateModelMenu(menu);
     }
     async function refreshTranscriptionModelsFromForm(form = appRoot?.querySelector('form[data-form="settings"]')) {
       if (!form) return false;
@@ -13497,7 +13923,7 @@ ${state.config.transcriptionApiKey}`;
       const menu = form.querySelector(".ii-model-menu");
       if (input) input.value = state.config.model;
       if (trigger) trigger.textContent = state.config.model || "请先获取模型";
-      if (menu) menu.innerHTML = renderModelOptions(unique([state.config.model, ...state.models]), state.config.model) || '<div class="ii-model-empty">未获取到模型。</div>';
+      updateModelMenu(menu);
     }
     async function refreshModelsFromConfig() {
       if (!state.config.apiKey) {
@@ -13529,13 +13955,12 @@ ${state.config.transcriptionApiKey}`;
     }
     function activateRegion(imageIndex, index) {
       if (!Number.isFinite(imageIndex) || !Number.isFinite(index)) return;
-      const cards = [...appRoot.querySelectorAll(".ii-region-card")];
-      const markers = [...appRoot.querySelectorAll(".ii-marker")];
-      const lines = [...appRoot.querySelectorAll(".ii-link-line")];
-      const matches = (item) => Number(item.dataset.imageIndex) === imageIndex && Number(item.dataset.index) === index;
-      cards.forEach((card) => card.classList.toggle("is-active", matches(card)));
-      markers.forEach((marker) => marker.classList.toggle("is-active", matches(marker)));
-      lines.forEach((line) => line.classList.toggle("is-active", matches(line)));
+      const selected = `[data-image-index="${imageIndex}"][data-index="${index}"]`;
+      const focusable = ":is(.ii-region-card, .ii-marker, .ii-link-line)";
+      for (const active of appRoot.querySelectorAll(`${focusable}.is-active`)) {
+        if (!active.matches(selected)) active.classList.remove("is-active");
+      }
+      for (const item of appRoot.querySelectorAll(`${focusable}${selected}`)) item.classList.add("is-active");
     }
     function clearRegionFocus(blur = true) {
       appRoot.querySelectorAll(".ii-region-card.is-active, .ii-marker.is-active, .ii-link-line.is-active").forEach((item) => item.classList.remove("is-active"));
@@ -13607,6 +14032,15 @@ ${state.config.transcriptionApiKey}`;
     }
     function installPageListeners() {
       const eventWindow = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
+      matchMedia("(max-width: 760px)").addEventListener("change", () => {
+        if (!state.open || state.tab !== "analysis" || !state.current) return;
+        const conversation = state.current;
+        if (conversation.status === "loading") updateProgressiveAnalysisUI(conversation);
+        else if (conversation.analysis) {
+          patchCompletedAnalysisStage(conversation);
+          if (conversation.deepClueStatus === "loading") updateDeepClueAnalysisUI(conversation);
+        }
+      });
       eventWindow.addEventListener("wheel", handlePreviewWheel, { capture: true, passive: false });
       document.addEventListener("pointerover", (event) => {
         if (event.pointerType === "touch" || state.open || !isCurrentSiteEnabled()) return;
@@ -13622,7 +14056,7 @@ ${state.config.transcriptionApiKey}`;
         positionHoverButton();
       }, true);
       document.addEventListener("pointerout", (event) => {
-        if (event.pointerType === "touch") return;
+        if (event.pointerType === "touch" || state.open || !state.hoveredImage) return;
         rememberHoverPointer(event);
         const image = imageTargetFromEvent(event);
         const imageAtPointer = imageTargetAtPoint(event.clientX, event.clientY);
@@ -13638,11 +14072,11 @@ ${state.config.transcriptionApiKey}`;
         clearTimeout(state.hoverTimer);
         scheduleHoverButtonPosition(true);
       }, true);
-      const updateHoverAfterScroll = () => {
+      const updateHoverAfterScroll = (event) => {
         hideTouchRecognitionMenu();
-        if (state.open) syncMobileAppViewport();
+        if (state.open && event.currentTarget === eventWindow.visualViewport) syncMobileAppViewport();
         if (hoverActions?.classList.contains("is-visible")) scheduleHoverButtonPosition();
-        if (hostFollowTarget) positionHostFollowSurface();
+        if (hostFollowTarget) scheduleHostFollowLayout();
       };
       document.addEventListener("scroll", updateHoverAfterScroll, { capture: true, passive: true });
       eventWindow.addEventListener("scroll", updateHoverAfterScroll, { capture: true, passive: true });
